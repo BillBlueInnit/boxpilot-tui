@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-无需任何 `install.sh` 外部安装脚本——`boxpilot-tui` 本身就是一个**纯独立单文件二进制程序**（Linux 下与桌面版一致基于原生 `glibc` 构建，采用 `rustls` 无任何 OpenSSL 或桌面动态库依赖；需 `glibc 2.39+`，老发行版可直接 `cargo build --release` 编译）：
+无需任何 `install.sh` 外部安装脚本——`boxpilot-tui` 本身就是一个**纯独立单文件二进制程序**（Linux 下动态链接系统标准 `glibc`，符号基线兼容至 **`glibc 2.17+`**，采用 `rustls` 无任何 OpenSSL 或桌面动态库依赖，直接兼容阿里云 Linux、CentOS 7/8、Rocky/Alma、Debian 10+、Ubuntu 18.04+、Arch 等主流服务器发行版）：
 
 1. 从 [Releases](https://github.com/BillBlueInnit/boxpilot-tui/releases) 下载对应架构压缩包：
    - **Linux x86_64**（原生 `glibc`）：`boxpilot-tui-<版本>-linux-x64.tar.gz`
@@ -56,13 +56,13 @@ cargo build --release -p boxpilot-tui
   - **跨 SSH 剪贴板复制（OSC 52）**：隔着 SSH（包括在 `tmux` / `screen` 内）一键将 `export` 命令、节点分享链接或报错日志直接复制到你本地电脑的剪贴板。
 - **原生开机自启与非交互 CLI 子命令**：
   - 自动识别并配置 **Linux `systemd`**、**Linux `OpenRC`**（Alpine / Gentoo）、**FreeBSD `rc.d`** 与 **OpenBSD `rc.d`** 开机自启服务。
-  - 提供完整子命令便于脚本调用与 `cron` 定时任务：`start`、`stop`、`restart`、`status`、`mode <rule|global|direct>`、`update`、`env [--unset]`、`wizard`。
+  - 提供完整子命令便于脚本调用与 `cron` 定时任务：`start`、`stop`、`restart`、`status`、`mode <rule|global|direct>`、`update`、`env [--unset]`、`reset [--all]`、`wizard`。
 
 ## 平台支持与数据目录
 
 | | Linux | FreeBSD / OpenBSD |
 | --- | --- | --- |
-| 二进制分发 | 原生 `glibc` 单文件（`x86_64`、`aarch64`，`glibc 2.39+`，无 `libssl`/GUI 依赖） | 原生 `x86_64` 二进制（或源码 `cargo build --release`） |
+| 二进制分发 | 原生 `glibc` 单文件（`x86_64`、`aarch64`，兼容 `glibc 2.17+`，无 `libssl`/GUI 依赖） | 原生 `x86_64` 二进制（或源码 `cargo build --release`） |
 | 开机自启服务 | `systemd`（`/etc/systemd/system/boxpilot-tui.service`）或 `OpenRC`（`/etc/init.d/boxpilot-tui`） | `/usr/local/etc/rc.d/boxpilot_tui`（FreeBSD）或 `/etc/rc.d/boxpilot_tui`（OpenBSD） |
 | TUN 权限授予 | `setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip`（或 `setuid` root） | Root 运行或通过 `sudo` / `doas` 设为 `setuid` root（`chown 0:0 && chmod u+s`） |
 | 终端与容器代理 | `proxy.sh` 智能脚本 + `docker.service.d/boxpilot-proxy.conf` | `proxy.sh` 智能脚本 |

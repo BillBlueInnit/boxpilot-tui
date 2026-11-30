@@ -10,10 +10,11 @@ use boxpilot_core::Engine;
 use boxpilot_core::model::ProxyMode;
 
 use crate::host::{running_pid, stop_detached};
-use crate::paths::{find_system_singbox, mark_initialized};
+use crate::paths::{clear_initialized, find_system_singbox, mark_initialized};
 use crate::server::{
     DockerProxyState, docker_proxy_state, env_export_snippet, is_boot_service_enabled,
-    is_shell_proxy_enabled, write_proxy_script,
+    is_shell_proxy_enabled, set_boot_service, set_docker_proxy, set_shell_proxy_enabled,
+    write_proxy_script,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub enum CommandAction {
     Mode(ProxyMode),
     Update,
     Env { unset: bool },
+    Reset { purge_core: bool },
     SmokeTest,
     Help,
     Version,
@@ -79,6 +81,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
                 let unset = it.any(|a| a == "--unset" || a == "-u" || a == "off");
                 action = CommandAction::Env { unset };
             }
+            "reset" | "--reset" => {
+                let purge_core = it.any(|a| a == "--all" || a == "--purge");
+                action = CommandAction::Reset { purge_core };
+                break;
+            }
             other => bail!("unknown argument `{other}` (run with --help for usage)"),
         }
     }
@@ -100,9 +107,11 @@ pub fn print_help() {
            mode <rule|global|direct> Switch routing mode live\n  \
            update                   Update all enabled subscriptions and rule-sets (ideal for cron)\n  \
            env [--unset]            Print shell export/unset lines: eval \"$(boxpilot-tui env)\"\n  \
+           reset [--all]            Stop sing-box and wipe all configuration files (--all also removes core)\n  \
            wizard                   Re-run the interactive first-run setup wizard\n\n\
          OPTIONS:\n  \
            -d, --data-dir <PATH>    Use a custom configuration/data directory\n  \
+               --reset [--all]      Alias for the `reset` command\n  \
                --skip-wizard        Open main console directly without first-run wizard\n  \
            -h, --help               Print help\n  \
            -V, --version            Print version",
@@ -242,6 +251,42 @@ pub async fn run_cli_command(engine: &Arc<Engine>, action: CommandAction) -> Res
             let s = engine.settings();
             print!("{}", env_export_snippet(s.mixed_port, &s.sysproxy_bypass, unset));
         }
+        CommandAction::Reset { purge_core } => {
+            let paths = engine.paths().clone();
+            let s = engine.settings();
+            if engine.clone().attach_running_core().await {
+                engine.clone().stop();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            stop_detached(&paths);
+            let _ = set_shell_proxy_enabled(&paths, s.mixed_port, &s.sysproxy_bypass, false);
+            if matches!(docker_proxy_state(), DockerProxyState::Enabled(_)) {
+                let _ = set_docker_proxy(false, s.mixed_port, &s.sysproxy_bypass, None);
+            }
+            if is_boot_service_enabled() {
+                let _ = set_boot_service(false, &paths, None);
+            }
+            clear_initialized(&paths);
+            engine.reset_blocking(boxpilot_core::ResetScope::ALL);
+            for extra in ["proxy.sh", "shell_proxy.enabled", "active_preset.txt"] {
+                let _ = std::fs::remove_file(paths.root.join(extra));
+            }
+            if purge_core {
+                let _ = std::fs::remove_dir_all(&paths.root);
+                println!("Reset complete: stopped sing-box and removed {}", paths.root.display());
+            } else {
+                // Remove empty root directory if no downloaded core binary exists inside `core/`.
+                let has_core = paths.default_core_path().is_file();
+                if !has_core {
+                    let _ = std::fs::remove_dir_all(&paths.root);
+                }
+                println!(
+                    "Reset complete: wiped all configuration, subscriptions, and rule-sets in {}{}.",
+                    paths.root.display(),
+                    if has_core { " (kept downloaded sing-box core; pass `reset --all` to remove it too)" } else { "" }
+                );
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -262,5 +307,11 @@ mod tests {
 
         let c = parse_args(["bp"].map(String::from)).unwrap();
         assert_eq!(c.action, CommandAction::Tui);
+
+        let d = parse_args(["bp", "--reset"].map(String::from)).unwrap();
+        assert_eq!(d.action, CommandAction::Reset { purge_core: false });
+
+        let e = parse_args(["bp", "reset", "--all"].map(String::from)).unwrap();
+        assert_eq!(e.action, CommandAction::Reset { purge_core: true });
     }
 }

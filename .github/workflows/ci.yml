@@ -1,5 +1,7 @@
-# Builds and tests BoxPilot TUI natively on Linux x64 and arm64 (glibc):
+# Builds and tests BoxPilot TUI on Linux x64 and arm64 against baseline glibc 2.17:
 #   * workspace unit tests (converter, config generator, rule-sets, CLI, server helpers)
+#   * dynamic glibc 2.17 build (`cargo zigbuild`) verified with `ldd` and `objdump -T`
+#     so binaries run on CentOS 7+, Alibaba Cloud Linux, Rocky/Alma, Debian 10+, Ubuntu 18.04+
 #   * generated configs validated with `sing-box check`
 #   * headless TUI smoke test (`boxpilot-tui --smoke-test`) rendering all 9 screens
 name: CI
@@ -26,49 +28,67 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux x64 (glibc), os: ubuntu-24.04, singbox: linux-amd64 }
-          - { name: Linux arm64 (glibc), os: ubuntu-24.04-arm, singbox: linux-arm64 }
+          - { name: Linux x64 (glibc 2.17+), os: ubuntu-24.04, rust_target: x86_64-unknown-linux-gnu, zig_target: x86_64-unknown-linux-gnu.2.17, singbox: linux-amd64 }
+          - { name: Linux arm64 (glibc 2.17+), os: ubuntu-24.04-arm, rust_target: aarch64-unknown-linux-gnu, zig_target: aarch64-unknown-linux-gnu.2.17, singbox: linux-arm64 }
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: mlugg/setup-zig@v2
+
+      - uses: taiki-e/install-action@cargo-zigbuild
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install build dependencies
+      - name: Install binutils
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          sudo apt-get install -y --no-install-recommends build-essential binutils pkg-config
 
       - name: Unit tests
         run: cargo test --workspace --locked
 
-      - name: Build release
+      - name: Build portable glibc 2.17+ release
         run: |
-          cargo build --release --locked -p boxpilot-tui -p boxpilot-core --examples --bins
-          ldd target/release/boxpilot-tui
+          set -euo pipefail
+          cargo zigbuild --release --locked --target ${{ matrix.zig_target }} -p boxpilot-tui
+          bin="target/${{ matrix.rust_target }}/release/boxpilot-tui"
+          ldd "$bin"
+          echo "Max GLIBC symbol versions required:"
+          objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV || true
+          if objdump -T "$bin" | grep -E 'GLIBC_2\.(2[0-9]|3[0-9]|4[0-9])'; then
+            echo "error: binary requires GLIBC >= 2.20 symbols" >&2
+            exit 1
+          fi
 
       - name: Download sing-box core & validate generated configs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          cargo build --release --locked -p boxpilot-core --examples
           tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p')
           curl -fsSL -o core.tar.gz \
             "https://github.com/SagerNet/sing-box/releases/download/v${tag}/sing-box-${tag}-${{ matrix.singbox }}.tar.gz"
           mkdir core
           tar -xzf core.tar.gz -C core
-          bin=$(find "$PWD/core" -type f -name sing-box | head -n1)
-          chmod +x "$bin"
+          sbin=$(find "$PWD/core" -type f -name sing-box | head -n1)
+          chmod +x "$sbin"
           ./target/release/examples/gen_config cfg
           for f in cfg/*-1.14.json; do
             echo "checking $f"
-            "$bin" check -D cfg -c "$(basename "$f")"
+            "$sbin" check -D cfg -c "$(basename "$f")"
           done
 
       - name: Headless TUI & CLI smoke test
         run: |
-          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" --smoke-test
-          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" status
-          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" env
+          bin="target/${{ matrix.rust_target }}/release/boxpilot-tui"
+          "$bin" --data-dir "$RUNNER_TEMP/bp-smoke" --smoke-test
+          "$bin" --data-dir "$RUNNER_TEMP/bp-smoke" status
+          "$bin" --data-dir "$RUNNER_TEMP/bp-smoke" env
+          "$bin" --data-dir "$RUNNER_TEMP/bp-smoke" --reset
+          test ! -d "$RUNNER_TEMP/bp-smoke"

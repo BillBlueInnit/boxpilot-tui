@@ -6,9 +6,7 @@
 //! - Self-installation into `$PATH` (`/usr/local/bin` or `~/.local/bin`) with `bp` short alias
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -604,19 +602,30 @@ pub fn detect_init_system() -> Option<InitSystem> {
 pub fn is_boot_service_enabled() -> bool {
     match detect_init_system() {
         Some(InitSystem::Systemd) => {
-            Path::new("/etc/systemd/system/multi-user.target.wants/boxpilot-tui.service").exists()
-                || Command::new("systemctl")
-                    .args(["is-enabled", "--quiet", "boxpilot-tui.service"])
-                    .status()
-                    .is_ok_and(|s| s.success())
+            if Path::new("/etc/systemd/system/multi-user.target.wants/boxpilot-tui.service").exists() {
+                return true;
+            }
+            if !Path::new("/etc/systemd/system/boxpilot-tui.service").is_file() {
+                return false;
+            }
+            // Always capture stdout & stderr (`.output()`) so systemctl never writes to the TUI terminal!
+            Command::new("systemctl")
+                .args(["is-enabled", "--quiet", "boxpilot-tui.service"])
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success())
         }
         Some(InitSystem::OpenRc) => Path::new("/etc/runlevels/default/boxpilot-tui").exists(),
         Some(InitSystem::FreeBsdRc) => std::fs::read_to_string("/etc/rc.conf.d/boxpilot_tui")
             .is_ok_and(|s| s.contains("YES")),
-        Some(InitSystem::OpenBsdRc) => Command::new("rcctl")
-            .args(["get", "boxpilot_tui", "status"])
-            .status()
-            .is_ok_and(|s| s.success()),
+        Some(InitSystem::OpenBsdRc) => {
+            Path::new("/etc/rc.d/boxpilot_tui").is_file()
+                && Command::new("rcctl")
+                    .args(["get", "boxpilot_tui", "status"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        }
         None => false,
     }
 }

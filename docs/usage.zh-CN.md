@@ -87,6 +87,7 @@ bp mode rule             # 实时切换分流模式：rule | global | direct
 bp update                # 更新全部已启用的订阅与外部规则集（适合写入 cron）
 eval "$(bp env)"         # 在当前终端立即生效代理环境变量
 eval "$(bp env --unset)" # 清除当前终端的代理环境变量
+bp reset                 # 停止内核并清理所有配置文件（加 --all 连同下载的内核一并删除；也可用 --reset）
 ```
 
 由于关闭 TUI 界面后不驻留额外守护进程，如需后台定期自动更新订阅，只需加一行 `crontab -e`：

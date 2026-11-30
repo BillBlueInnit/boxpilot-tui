@@ -1436,9 +1436,18 @@ impl App {
             }
             ConfirmKind::DeleteRuleSet(id) => self.engine.clone().remove_rule_provider(&id),
             ConfirmKind::ResetAll => {
-                stop_detached(self.engine.paths());
-                clear_initialized(self.engine.paths());
+                let paths = self.engine.paths().clone();
+                let s = self.engine.settings();
+                stop_detached(&paths);
+                let _ = set_shell_proxy_enabled(&paths, s.mixed_port, &s.sysproxy_bypass, false);
+                clear_initialized(&paths);
                 self.engine.reset_blocking(ResetScope::ALL);
+                for extra in ["proxy.sh", "shell_proxy.enabled", "active_preset.txt"] {
+                    let _ = std::fs::remove_file(paths.root.join(extra));
+                }
+                if !paths.default_core_path().is_file() {
+                    let _ = std::fs::remove_dir_all(&paths.root);
+                }
                 self.should_quit = true;
             }
         }

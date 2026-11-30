@@ -8,7 +8,7 @@ A standalone, zero-dependency terminal proxy manager for **Linux and BSD** headl
 
 ## Quick start
 
-No external `install.sh` script is required — `boxpilot-tui` ships as a **single standalone binary** built natively against `glibc` on Linux (requiring `glibc 2.39+`, with `rustls` and zero GUI or OpenSSL library dependencies) and FreeBSD:
+No external `install.sh` script is required — `boxpilot-tui` ships as a **single standalone binary** dynamically linked against standard `glibc` (`glibc 2.17+` baseline — runs out of the box on CentOS 7+, Alibaba Cloud Linux, Rocky/Alma, Debian 10+, Ubuntu 18.04+, Fedora and Arch, with `rustls` and zero GUI or OpenSSL library dependencies) and FreeBSD:
 
 1. Download the archive for your system from [Releases](https://github.com/BillBlueInnit/boxpilot-tui/releases):
    - **Linux x86_64** (`glibc`): `boxpilot-tui-<version>-linux-x64.tar.gz`
@@ -56,13 +56,13 @@ cargo build --release -p boxpilot-tui
   - **SSH Clipboard (OSC 52)**: copies `export http_proxy=…` snippets, node share links, and log lines straight to your local computer's clipboard over SSH (including inside `tmux` and `screen`).
 - **Native boot autostart & CLI subcommands**:
   - Supports **Linux `systemd`**, **Linux `OpenRC`** (Alpine / Gentoo), **FreeBSD `rc.d`**, and **OpenBSD `rc.d`**.
-  - Non-interactive CLI commands for scripts and `cron`: `start`, `stop`, `restart`, `status`, `mode <rule|global|direct>`, `update`, `env [--unset]`, and `wizard`.
+  - Non-interactive CLI commands for scripts and `cron`: `start`, `stop`, `restart`, `status`, `mode <rule|global|direct>`, `update`, `env [--unset]`, `reset [--all]`, and `wizard`.
 
 ## Platforms & paths
 
 | | Linux | FreeBSD / OpenBSD |
 | --- | --- | --- |
-| Binary | Native `glibc` ELF (`x86_64`, `aarch64`; `glibc 2.39+`, `rustls`, no `libssl`/GUI deps) | Native `x86_64` ELF (or `cargo build --release`) |
+| Binary | Dynamic `glibc` ELF (`x86_64`, `aarch64`; `glibc 2.17+`, `rustls`, no `libssl`/GUI deps) | Native `x86_64` ELF (or `cargo build --release`) |
 | Boot service | `systemd` (`/etc/systemd/system/boxpilot-tui.service`) or `OpenRC` (`/etc/init.d/boxpilot-tui`) | `/usr/local/etc/rc.d/boxpilot_tui` (FreeBSD) or `/etc/rc.d/boxpilot_tui` (OpenBSD) |
 | TUN permission | `setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip` (falls back to `setuid` root) | Root or `setuid` root (`chown 0:0 && chmod u+s`) via `sudo` / `doas` |
 | Shell & Docker | `proxy.sh` + `docker.service.d/boxpilot-proxy.conf` | `proxy.sh` |

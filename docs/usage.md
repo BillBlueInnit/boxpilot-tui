@@ -85,6 +85,7 @@ bp mode rule             # Switch mode: rule | global | direct
 bp update                # Refresh all enabled subscriptions & rule-sets (ideal for cron)
 eval "$(bp env)"         # Export proxy variables in the current shell
 eval "$(bp env --unset)" # Unset proxy variables in the current shell
+bp reset                 # Stop sing-box and wipe all configuration files (`--all` also deletes core)
 ```
 
 Because no `boxpilot-tui` daemon stays in RAM when the TUI is closed, you can schedule periodic background subscription refreshes with a standard `crontab -e` entry:
