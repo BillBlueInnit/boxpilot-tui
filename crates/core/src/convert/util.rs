@@ -223,8 +223,8 @@ impl TlsOpts {
             .as_deref()
             .map(str::trim)
             .filter(|f| !f.is_empty() && *f != "none");
-        // REALITY requires uTLS. Modern Xray v26.9.8+ REALITY servers (e.g. JustMySocks)
-        // reject ClientHellos missing the post-quantum `X25519MLKEM768` key share, which
+        // REALITY requires uTLS. Modern REALITY servers (Xray-core v26.9.8+) reject
+        // ClientHellos missing the post-quantum `X25519MLKEM768` key share, which older
         // non-Chrome uTLS profiles (`firefox`, `safari`, `ios`, `randomized`, ...) omit.
         if fp.is_some() || reality.is_some() {
             let fp = if reality.is_some() {

@@ -166,21 +166,24 @@ pub fn spawn_detached(paths: &Paths, core: &Path, config: &str) -> Result<()> {
     let pid = child.id();
     let _ = std::fs::write(DetachedCoreHost::pid_file(paths), format!("{pid}\n"));
 
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(config)
-        && let Some(tproxy_in) = parsed["inbounds"]
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(config) {
+        if let Some(tproxy_in) = parsed["inbounds"]
             .as_array()
             .and_then(|arr| arr.iter().find(|i| i["type"] == "tproxy"))
-    {
-        let port = tproxy_in["listen_port"].as_u64().unwrap_or(7893) as u16;
-        let ipv6 = parsed["dns"]["strategy"].as_str() != Some("ipv4_only");
-        std::thread::sleep(Duration::from_millis(120));
-        if !is_singbox_pid_alive(pid) {
-            let _ = std::fs::remove_file(DetachedCoreHost::pid_file(paths));
-            bail!("sing-box exited immediately on startup (check [9] Logs for details)");
-        }
-        if let Err(e) = crate::tproxy::apply_tproxy_rules(port, ipv6, None) {
-            stop_detached(paths);
-            return Err(e.context("apply Linux TProxy firewall rules"));
+        {
+            let port = tproxy_in["listen_port"].as_u64().unwrap_or(7893) as u16;
+            let ipv6 = parsed["dns"]["strategy"].as_str() != Some("ipv4_only");
+            std::thread::sleep(Duration::from_millis(120));
+            if !is_singbox_pid_alive(pid) {
+                let _ = std::fs::remove_file(DetachedCoreHost::pid_file(paths));
+                bail!("sing-box exited immediately on startup (check [9] Logs for details)");
+            }
+            if let Err(e) = crate::tproxy::apply_tproxy_rules(port, ipv6, None) {
+                stop_detached(paths);
+                return Err(e.context("apply Linux TProxy firewall rules"));
+            }
+        } else if parsed["route"]["default_mark"].is_u64() {
+            crate::tproxy::apply_nat_bypass_only_quiet();
         }
     }
 
@@ -211,6 +214,106 @@ pub fn stop_detached(paths: &Paths) {
         let _ = libc::kill(pid as i32, libc::SIGKILL);
     }
     let _ = std::fs::remove_file(&pid_file);
+}
+
+/// Force-stops both the tracked `sing-box.pid` process and any orphaned `sing-box` processes
+/// referencing `paths.root`, plus any other running `boxpilot-tui` / `bp` TUI instances.
+pub fn force_stop_processes(paths: &Paths) -> (usize, usize) {
+    let my_pid = std::process::id();
+    let mut singbox_pids = Vec::new();
+    if let Some(p) = running_pid(paths) {
+        singbox_pids.push(p);
+    }
+
+    let mut tui_pids = Vec::new();
+    let root_needle = paths.root.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == my_pid {
+                continue;
+            }
+            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+            let comm = comm.trim();
+            let cmdline_bytes = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let cmdline: String = cmdline_bytes
+                .split(|b| *b == 0)
+                .map(|s| String::from_utf8_lossy(s))
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            if comm == "sing-box"
+                && (cmdline.contains(&root_needle) || cmdline.contains("boxpilot-tui"))
+                && !singbox_pids.contains(&pid)
+            {
+                singbox_pids.push(pid);
+            } else if (comm == "boxpilot-tui" || comm == "bp") && !tui_pids.contains(&pid) {
+                tui_pids.push(pid);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-ax", "-o", "pid=,comm=,args="])
+            .stdin(Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                let Some(Ok(pid)) = parts.next().map(str::parse::<u32>) else { continue };
+                if pid == 0 || pid == my_pid {
+                    continue;
+                }
+                let comm = parts.next().unwrap_or("");
+                let rest: Vec<&str> = parts.collect();
+                let args = rest.join(" ");
+                if comm.contains("sing-box") && (args.contains(&root_needle) || args.contains("boxpilot-tui")) {
+                    if !singbox_pids.contains(&pid) {
+                        singbox_pids.push(pid);
+                    }
+                } else if (comm == "boxpilot-tui" || comm == "bp") && !tui_pids.contains(&pid) {
+                    tui_pids.push(pid);
+                }
+            }
+        }
+    }
+
+    // Send SIGTERM first so TUI restores raw mode and sing-box closes sockets cleanly.
+    for &pid in singbox_pids.iter().chain(tui_pids.iter()) {
+        unsafe {
+            let _ = libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < deadline {
+        let any_alive = singbox_pids
+            .iter()
+            .chain(tui_pids.iter())
+            .any(|&p| unsafe { libc::kill(p as i32, 0) == 0 });
+        if !any_alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    for &pid in singbox_pids.iter().chain(tui_pids.iter()) {
+        unsafe {
+            if libc::kill(pid as i32, 0) == 0 {
+                let _ = libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(DetachedCoreHost::pid_file(paths));
+    crate::tproxy::cleanup_tproxy_quiet();
+    (singbox_pids.len(), tui_pids.len())
 }
 
 /// Reads the last `max_lines` from the persistent `sing-box.log` file on disk

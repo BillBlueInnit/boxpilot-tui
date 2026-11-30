@@ -642,7 +642,7 @@ fn build_route(s: &Settings, rs: &mut RuleSets, custom: Vec<Value>) -> Value {
         "find_process": true,
         "default_domain_resolver": { "server": "dns-direct" },
     });
-    if s.tproxy_enabled && !s.tun_enabled {
+    if !s.tun_enabled && (s.tproxy_enabled || (cfg!(target_os = "linux") && crate::sys::is_elevated())) {
         route["default_mark"] = json!(TPROXY_BYPASS_MARK);
     }
     route

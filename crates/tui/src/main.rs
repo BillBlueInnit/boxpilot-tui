@@ -18,8 +18,8 @@ use boxpilot_core::Engine;
 use boxpilot_core::model::UpdateMode;
 
 use crate::cli::{
-    CommandAction, ensure_system_core_fallback, parse_args, print_help, run_cli_command,
-    wipe_configuration,
+    CommandAction, ensure_system_core_fallback, force_stop_all, parse_args, print_help,
+    run_cli_command, wipe_configuration,
 };
 use crate::host::DetachedCoreHost;
 use crate::i18n::set_language;
@@ -47,6 +47,14 @@ fn main() -> Result<()> {
     }
 
     let paths = resolve_paths(cli.data_dir.as_deref());
+
+    if cli.action == CommandAction::Stop {
+        let (sb_cnt, tui_cnt) = force_stop_all(&paths);
+        println!(
+            "Stopped proxy service and cleaned up system/transparent proxy settings (sing-box stopped: {sb_cnt}, TUI closed: {tui_cnt})."
+        );
+        return Ok(());
+    }
 
     if let CommandAction::Reset { purge_core } = cli.action {
         let had_core = paths.default_core_path().is_file();

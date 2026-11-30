@@ -3,12 +3,12 @@
 //! Uses `nftables` (`table inet boxpilot_tproxy`) when available and automatically falls
 //! back to `iptables` (`-t mangle`) + `ip rule` / `ip route`.
 //!
-//! Safety guarantees for remote SSH / cloud servers (Aliyun, Tencent, AWS, etc.):
+//! Safety guarantees for remote SSH & cloud servers:
 //! 1. `meta mark 0x1ed4 return` — bypasses all outbound sockets of `sing-box` (`route.default_mark`).
-//! 2. `ct direction reply return` — never hijacks reply packets of incoming SSH (on ANY port) or hosted services.
+//! 2. `ct direction reply return` — never hijacks reply packets of incoming SSH (on any port) or hosted services.
 //! 3. `fib daddr type { local, broadcast, anycast, multicast }` — never hijacks traffic addressed to the host itself.
-//! 4. Private & cloud-metadata bypass (`100.64.0.0/10` covers Aliyun `100.100.x.x` internal DNS/metadata/mirrors,
-//!    plus RFC1918, loopback, link-local, multicast).
+//! 4. Private & reserved CIDR bypass (`100.64.0.0/10` covers CGNAT & cloud internal DNS/metadata endpoints,
+//!    alongside RFC1918, loopback, link-local, and multicast ranges).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -75,7 +75,7 @@ pub fn is_tproxy_active() -> bool {
     false
 }
 
-/// Builds the idempotent shell script that tears down any previous `boxpilot` TProxy rules.
+/// Builds the idempotent shell script that tears down any previous `boxpilot` TProxy / NAT bypass rules.
 pub fn build_cleanup_script() -> String {
     format!(
         r#"
@@ -84,6 +84,7 @@ nft delete table inet boxpilot_tproxy 2>/dev/null || true
 
 for ipt in iptables ip6tables; do
     if command -v "$ipt" >/dev/null 2>&1; then
+        while "$ipt" -t nat -D OUTPUT -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null; do :; done
         "$ipt" -t mangle -D PREROUTING -j BOXPILOT_PRE 2>/dev/null || true
         "$ipt" -t mangle -D OUTPUT -j BOXPILOT_OUT 2>/dev/null || true
         "$ipt" -t mangle -F BOXPILOT_PRE 2>/dev/null || true
@@ -98,8 +99,10 @@ if command -v ip >/dev/null 2>&1; then
     ip route flush table {table} 2>/dev/null || true
     while ip -6 rule del fwmark 0x{fwmark:x} table {table} 2>/dev/null; do :; done
     ip -6 route flush table {table} 2>/dev/null || true
+    ip link del BoxPilot 2>/dev/null || true
 fi
 "#,
+        bypass = TPROXY_BYPASS_MARK,
         fwmark = TPROXY_FWMARK,
         table = TPROXY_TABLE,
     )
@@ -177,6 +180,13 @@ pub fn build_apply_script(port: u16, ipv6: bool) -> String {
         r#"{cleanup}
 modprobe nft_tproxy 2>/dev/null || true
 modprobe xt_TPROXY 2>/dev/null || true
+
+# Exempt sing-box's own marked outbound sockets from any host `nat OUTPUT` port-443/80 DNAT rules.
+for ipt in iptables ip6tables; do
+    if command -v "$ipt" >/dev/null 2>&1; then
+        "$ipt" -t nat -I OUTPUT 1 -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null || true
+    fi
+done
 
 ip rule add fwmark 0x{fwmark:x} table {table}
 ip route replace local 0.0.0.0/0 dev lo table {table}
@@ -301,9 +311,30 @@ pub fn cleanup_tproxy_rules(password: Option<&str>) -> Result<()> {
 
 /// Best-effort silent cleanup on service stop / reset (uses root or `sudo -n` without blocking).
 pub fn cleanup_tproxy_quiet() {
-    if cfg!(target_os = "linux") && is_tproxy_active() {
+    if cfg!(target_os = "linux") {
         let _ = cleanup_tproxy_rules(None);
     }
+}
+
+/// Exempts `sing-box` outbound sockets (`SO_MARK = 0x1ed4`) from host `nat OUTPUT` DNAT redirectors
+/// even when running in port-only mode as root on Linux.
+pub fn apply_nat_bypass_only_quiet() {
+    if !cfg!(target_os = "linux") || !boxpilot_core::sys::is_elevated() {
+        return;
+    }
+    let script = format!(
+        r#"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+for ipt in iptables ip6tables; do
+    if command -v "$ipt" >/dev/null 2>&1; then
+        while "$ipt" -t nat -D OUTPUT -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null; do :; done
+        "$ipt" -t nat -I OUTPUT 1 -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null || true
+    fi
+done
+"#,
+        bypass = TPROXY_BYPASS_MARK,
+    );
+    let _ = run_root_script(&script, None);
 }
 
 /// Pre-flight check for non-root users: ensures `sing-box` has `CAP_NET_ADMIN` (via `setcap` / `04755`)

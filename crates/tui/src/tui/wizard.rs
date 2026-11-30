@@ -101,7 +101,7 @@ impl Wizard {
     }
 
     pub fn run(&mut self, terminal: &mut AppTerminal) -> Result<()> {
-        while !self.finished {
+        while !self.finished && !crate::tui::TERM_SIGNALLED.load(std::sync::atomic::Ordering::Relaxed) {
             terminal.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(80))? {
                 if let TermEvent::Key(key) = event::read()? {
@@ -111,7 +111,9 @@ impl Wizard {
                 }
             }
         }
-        mark_initialized(self.engine.paths());
+        if !crate::tui::TERM_SIGNALLED.load(std::sync::atomic::Ordering::Relaxed) {
+            mark_initialized(self.engine.paths());
+        }
         Ok(())
     }
 
@@ -595,13 +597,13 @@ impl Wizard {
                             Gauge::default()
                                 .gauge_style(Style::default().fg(Color::Cyan))
                                 .percent(pct)
-                                .label(format!("Downloading sing-box… {pct}%")),
+                                .label(t!("wiz.step3.downloading", pct)),
                             sub[1],
                         );
                     }
                     CoreDownloadState::Checking | CoreDownloadState::Installing => {
                         frame.render_widget(
-                            Paragraph::new("Working… please wait").style(Style::default().fg(Color::Cyan)),
+                            Paragraph::new(t!("wiz.step3.working")).style(Style::default().fg(Color::Cyan)),
                             sub[1],
                         );
                     }
@@ -613,17 +615,17 @@ impl Wizard {
                     }
                     CoreDownloadState::UpToDate(v) => {
                         frame.render_widget(
-                            Paragraph::new(format!("✓ sing-box {v} ready")).style(Style::default().fg(Color::Green)),
+                            Paragraph::new(t!("wiz.step3.ready", v)).style(Style::default().fg(Color::Green)),
                             sub[1],
                         );
                     }
                     _ => {
                         let mirror_disp = if self.mirror_editing {
-                            format!("Mirror: {}▌  (Enter to save)", self.mirror_input)
+                            t!("wiz.step3.mirror_edit", self.mirror_input)
                         } else if self.mirror_input.is_empty() {
-                            format!("Mirror: {}", t!("core.direct"))
+                            t!("wiz.step3.mirror_cur", t!("core.direct"))
                         } else {
-                            format!("Mirror: {}", self.mirror_input)
+                            t!("wiz.step3.mirror_cur", self.mirror_input)
                         };
                         frame.render_widget(
                             Paragraph::new(mirror_disp).style(Style::default().fg(Color::Indexed(250))),
@@ -634,14 +636,14 @@ impl Wizard {
                 let pre_chk = if s.core_prerelease { "[✓]" } else { "[ ]" };
                 let rows = if installed {
                     vec![
-                        format!("» {}", t!("wiz.step3.continue")),
+                        t!("wiz.step3.continue").to_string(),
                         format!("{pre_chk} {}", t!("wiz.step3.prerelease")),
                         t!("wiz.step3.mirror").to_string(),
                         t!("wiz.step3.download").to_string(),
                     ]
                 } else {
                     vec![
-                        format!("» {}", t!("wiz.step3.download")),
+                        t!("wiz.step3.download").to_string(),
                         format!("{pre_chk} {}", t!("wiz.step3.prerelease")),
                         t!("wiz.step3.mirror").to_string(),
                         t!("wiz.step3.skip").to_string(),
@@ -674,7 +676,7 @@ impl Wizard {
                 items.push(selectable_row(self.cursor == 5, f2));
 
                 items.push(ListItem::new(Line::from("")));
-                items.push(selectable_row(self.cursor == 6, format!("» {}", t!("wiz.step4.next"))));
+                items.push(selectable_row(self.cursor == 6, t!("wiz.step4.next").to_string()));
                 frame.render_widget(List::new(items), chunks[1]);
             }
             Step::Intake => {
@@ -730,7 +732,7 @@ impl Wizard {
                     format!("{} {}", check(self.opt_boot, init_sys.is_some()), t!("wiz.step5.boot", init_name)),
                 ));
                 items.push(ListItem::new(Line::from("")));
-                items.push(selectable_row(self.cursor == 6, format!("» {}", t!("wiz.step5.next"))));
+                items.push(selectable_row(self.cursor == 6, t!("wiz.step5.next").to_string()));
                 frame.render_widget(List::new(items), chunks[1]);
             }
             Step::ImportSub => {
@@ -799,7 +801,7 @@ pub fn draw_password_modal(frame: &mut Frame, pw: &str, err: Option<&str>) {
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("  Password: {masked}▌"),
+            format!("  {}: {masked}▌", t!("prompt.password_field")),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         )),
     ];
@@ -809,9 +811,9 @@ pub fn draw_password_modal(frame: &mut Frame, pw: &str, err: Option<&str>) {
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled("[Enter]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-            Span::styled(" Submit   ", Style::default().fg(Color::Indexed(252))),
+            Span::styled(format!(" {}   ", t!("btn.submit")), Style::default().fg(Color::Indexed(252))),
             Span::styled("[Esc]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-            Span::styled(" Cancel", Style::default().fg(Color::Indexed(252))),
+            Span::styled(format!(" {}", t!("btn.cancel")), Style::default().fg(Color::Indexed(252))),
         ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);

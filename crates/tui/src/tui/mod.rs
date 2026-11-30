@@ -8,7 +8,23 @@ use std::io::{self, Stdout, stdout};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+pub(crate) static TERM_SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term_signal(_sig: libc::c_int) {
+    TERM_SIGNALLED.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() {
+    TERM_SIGNALLED.store(false, Ordering::Relaxed);
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_term_signal as *const () as libc::sighandler_t);
+    }
+}
 
 use anyhow::Result;
 use boxpilot_core::clash_api::Traffic;
@@ -1619,6 +1635,7 @@ pub fn run_interactive(
     need_wizard: bool,
     skip_wizard: bool,
 ) -> Result<()> {
+    install_signal_handlers();
     let mut terminal = setup_terminal()?;
     let run_res = (|| -> Result<()> {
         if need_wizard && !skip_wizard {
@@ -1627,7 +1644,7 @@ pub fn run_interactive(
         }
 
         let mut app = App::new(engine.clone(), events);
-        while !app.should_quit {
+        while !app.should_quit && !TERM_SIGNALLED.load(Ordering::Relaxed) {
             app.drain_engine_events();
             if app.run_wizard_next {
                 app.run_wizard_next = false;
@@ -1649,7 +1666,7 @@ pub fn run_interactive(
         }
         if app.stop_on_quit {
             engine.shutdown_blocking();
-            stop_detached(engine.paths());
+            let _ = crate::cli::force_stop_all(engine.paths());
         }
         Ok(())
     })();

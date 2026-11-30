@@ -547,9 +547,9 @@ mod tests {
 
         // Standard base64 `+`/`/`/`=` in `pbk` must NOT turn `+` into space and must normalize to RawURL base64,
         // and non-PQ fingerprints (`firefox`, `random`) coerce to `chrome` for REALITY.
-        let jms = parse_uri("vless://uuid@c62s2.portablesubmarines.com:17395?encryption=none&security=reality&sni=www.yahoo.com&fp=firefox&pbk=Abc+Def/Ghi=&sid=01ab&flow=xtls-rprx-vision&type=tcp#JMS-1405634@c62s2.portablesubmarines.com:17395").unwrap();
-        assert_eq!(jms.outbound["tls"]["reality"]["public_key"], "Abc-Def_Ghi");
-        assert_eq!(jms.outbound["tls"]["utls"]["fingerprint"], "chrome");
+        let r2 = parse_uri("vless://uuid@node.example.com:443?encryption=none&security=reality&sni=www.yahoo.com&fp=firefox&pbk=Abc+Def/Ghi=&sid=01ab&flow=xtls-rprx-vision&type=tcp#Reality-2").unwrap();
+        assert_eq!(r2.outbound["tls"]["reality"]["public_key"], "Abc-Def_Ghi");
+        assert_eq!(r2.outbound["tls"]["utls"]["fingerprint"], "chrome");
     }
 
     #[test]

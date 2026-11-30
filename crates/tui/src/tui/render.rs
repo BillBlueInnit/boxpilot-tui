@@ -1011,9 +1011,9 @@ fn draw_modal(frame: &mut Frame, modal: &Modal) {
                 Line::from(vec![
                     Span::raw("  "),
                     Span::styled("[Enter / Y]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                    Span::styled(" Confirm     ", Style::default().fg(Color::White)),
+                    Span::styled(format!(" {}     ", t!("btn.confirm")), Style::default().fg(Color::White)),
                     Span::styled("[Esc / N]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-                    Span::styled(" Cancel", Style::default().fg(Color::White)),
+                    Span::styled(format!(" {}", t!("btn.cancel")), Style::default().fg(Color::White)),
                 ]),
             ];
             frame.render_widget(Paragraph::new(text).alignment(Alignment::Left), inner);

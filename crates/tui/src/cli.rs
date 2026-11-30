@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use boxpilot_core::Engine;
 use boxpilot_core::model::ProxyMode;
 
-use crate::host::{running_pid, stop_detached};
+use crate::host::{force_stop_processes, running_pid, stop_detached};
 use crate::paths::{clear_initialized, find_system_singbox, mark_initialized};
 use crate::server::{
     DockerProxyState, docker_proxy_state, env_export_snippet, is_boot_service_enabled,
@@ -64,11 +64,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
             "--skip-wizard" => skip_wizard = true,
             "--smoke-test" => action = CommandAction::SmokeTest,
             "wizard" | "--wizard" | "init" | "--init" => action = CommandAction::Wizard,
-            "start" | "on" => action = CommandAction::Start,
-            "stop" | "off" => action = CommandAction::Stop,
-            "restart" | "reload" => action = CommandAction::Restart,
-            "status" => action = CommandAction::Status,
-            "update" => action = CommandAction::Update,
+            "start" | "--start" | "on" => action = CommandAction::Start,
+            "stop" | "--stop" | "off" => action = CommandAction::Stop,
+            "restart" | "--restart" | "reload" => action = CommandAction::Restart,
+            "status" | "--status" => action = CommandAction::Status,
+            "update" | "--update" => action = CommandAction::Update,
             "mode" => {
                 let raw = it
                     .next()
@@ -101,16 +101,17 @@ pub fn print_help() {
          COMMANDS:\n  \
            (none)                   Open the interactive TUI console (runs setup wizard on first launch)\n  \
            start                    Start sing-box in the background\n  \
-           stop                     Stop the background sing-box service\n  \
+           stop                     Force-stop sing-box, TUI instances, and clear system/transparent proxies\n  \
            restart                  Reload configuration and restart sing-box\n  \
-           status                   Print proxy, port, node, TUN and environment status\n  \
+           status                   Print proxy, port, node, transparent mode and environment status\n  \
            mode <rule|global|direct> Switch routing mode live\n  \
            update                   Update all enabled subscriptions and rule-sets (ideal for cron)\n  \
            env [--unset]            Print shell export/unset lines: eval \"$(boxpilot-tui env)\"\n  \
-           reset [--all]            Stop sing-box and wipe all configuration files (--all also removes core)\n  \
+           reset [--all]            Stop everything and wipe all configuration files (--all also removes core)\n  \
            init / wizard            Reset configuration and force-open the interactive setup wizard\n\n\
          OPTIONS:\n  \
            -d, --data-dir <PATH>    Use a custom configuration/data directory\n  \
+               --stop               Force-stop sing-box & TUI and clean up system/transparent proxies\n  \
                --init, --wizard     Reset configuration and force-open the setup wizard\n  \
                --reset [--all]      Alias for the `reset` command\n  \
                --skip-wizard        Open main console directly without first-run wizard\n  \
@@ -120,16 +121,25 @@ pub fn print_help() {
     );
 }
 
-/// Auto-links a system-installed `sing-box` into `settings.core_path` if no downloaded
-/// core sits in `<data_dir>/core/sing-box` yet.
-/// Stops background `sing-box`, removes shell/Docker/autostart hooks, and wipes all
-/// configuration files in `paths` (keeping downloaded `core/sing-box` unless `purge_core` is true).
-pub fn wipe_configuration(paths: &boxpilot_core::store::Paths, purge_core: bool) {
-    stop_detached(paths);
-    let _ = set_shell_proxy_enabled(paths, 7890, boxpilot_core::model::DEFAULT_BYPASS, false);
+/// Force-stops background `sing-box`, any running `boxpilot-tui` / `bp` instances,
+/// and cleans up all system / transparent / shell / Docker proxy configurations.
+pub fn force_stop_all(paths: &boxpilot_core::store::Paths) -> (usize, usize) {
+    let counts = force_stop_processes(paths);
+    let _ = boxpilot_core::sys::clear_system_proxy();
+    let _ = std::fs::remove_file(paths.run_dir.join("sysproxy.applied"));
+    if paths.root.exists() {
+        let _ = set_shell_proxy_enabled(paths, 7890, boxpilot_core::model::DEFAULT_BYPASS, false);
+    }
     if matches!(docker_proxy_state(), DockerProxyState::Enabled(_)) {
         let _ = set_docker_proxy(false, 7890, boxpilot_core::model::DEFAULT_BYPASS, None);
     }
+    counts
+}
+
+/// Stops background `sing-box` & TUI instances, removes shell/Docker/autostart/TProxy hooks,
+/// and wipes all configuration files in `paths` (keeping downloaded `core/sing-box` unless `purge_core` is true).
+pub fn wipe_configuration(paths: &boxpilot_core::store::Paths, purge_core: bool) {
+    let _ = force_stop_all(paths);
     if is_boot_service_enabled() {
         let _ = set_boot_service(false, paths, None);
     }
@@ -142,6 +152,7 @@ pub fn wipe_configuration(paths: &boxpilot_core::store::Paths, purge_core: bool)
         paths.subs_file(),
         paths.rules_file(),
         paths.root.join("proxy.sh"),
+        paths.root.join("proxy.fish"),
         paths.root.join("shell_proxy.enabled"),
         paths.root.join("active_preset.txt"),
     ] {
@@ -363,5 +374,8 @@ mod tests {
 
         let f = parse_args(["bp", "--init"].map(String::from)).unwrap();
         assert_eq!(f.action, CommandAction::Wizard);
+
+        let g = parse_args(["bp", "--stop"].map(String::from)).unwrap();
+        assert_eq!(g.action, CommandAction::Stop);
     }
 }
