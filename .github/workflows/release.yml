@@ -1,0 +1,117 @@
+# Publishes standalone release archives when a matching `vX.Y.Z` tag is pushed:
+#   * boxpilot-tui-<version>-linux-x64.tar.gz   (native glibc)
+#   * boxpilot-tui-<version>-linux-arm64.tar.gz (native glibc)
+#   * boxpilot-tui-<version>-freebsd-x64.tar.gz (native FreeBSD)
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64 (glibc), os: ubuntu-24.04, platform: linux-x64 }
+          - { name: Linux arm64 (glibc), os: ubuntu-24.04-arm, platform: linux-arm64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+
+      - name: Verify tag matches workspace version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          test "v$version" = "$TAG"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build & package
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p boxpilot-tui
+          ldd target/release/boxpilot-tui
+          mkdir -p pkg out
+          cp target/release/boxpilot-tui pkg/
+          chmod 0755 pkg/boxpilot-tui
+          cp LICENSE README.md README.zh-CN.md README.ru.md pkg/
+          tar -czf "out/boxpilot-tui-${VERSION}-${{ matrix.platform }}.tar.gz" -C pkg .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  freebsd:
+    name: FreeBSD x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build on FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y curl gmake
+          run: |
+            set -eu
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+            test "v$version" = "${{ env.TAG }}"
+            cargo build --release --locked -p boxpilot-tui
+            mkdir -p pkg out
+            cp target/release/boxpilot-tui pkg/
+            chmod 0755 pkg/boxpilot-tui
+            cp LICENSE README.md README.zh-CN.md README.ru.md pkg/
+            tar -czf "out/boxpilot-tui-${version}-freebsd-x64.tar.gz" -C pkg .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: freebsd-x64
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, freebsd]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          name: BoxPilot TUI ${{ env.TAG }}
+          generate_release_notes: true
+          files: dist/*

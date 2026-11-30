@@ -1,0 +1,74 @@
+# Builds and tests BoxPilot TUI natively on Linux x64 and arm64 (glibc):
+#   * workspace unit tests (converter, config generator, rule-sets, CLI, server helpers)
+#   * generated configs validated with `sing-box check`
+#   * headless TUI smoke test (`boxpilot-tui --smoke-test`) rendering all 9 screens
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64 (glibc), os: ubuntu-24.04, singbox: linux-amd64 }
+          - { name: Linux arm64 (glibc), os: ubuntu-24.04-arm, singbox: linux-arm64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+
+      - name: Unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build release
+        run: |
+          cargo build --release --locked -p boxpilot-tui -p boxpilot-core --examples --bins
+          ldd target/release/boxpilot-tui
+
+      - name: Download sing-box core & validate generated configs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p')
+          curl -fsSL -o core.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v${tag}/sing-box-${tag}-${{ matrix.singbox }}.tar.gz"
+          mkdir core
+          tar -xzf core.tar.gz -C core
+          bin=$(find "$PWD/core" -type f -name sing-box | head -n1)
+          chmod +x "$bin"
+          ./target/release/examples/gen_config cfg
+          for f in cfg/*-1.14.json; do
+            echo "checking $f"
+            "$bin" check -D cfg -c "$(basename "$f")"
+          done
+
+      - name: Headless TUI & CLI smoke test
+        run: |
+          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" --smoke-test
+          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" status
+          ./target/release/boxpilot-tui --data-dir "$RUNNER_TEMP/bp-smoke" env

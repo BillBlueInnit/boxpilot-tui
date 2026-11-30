@@ -1,0 +1,36 @@
+#!/usr/bin/env sh
+# Ensures crates/core in boxpilot-tui has synced any newer commits or working
+# tree edits from sibling ../boxpilot/crates/core before pushing to GitHub.
+set -eu
+
+ROOT="$(git rev-parse --show-toplevel)"
+UPSTREAM="${BOXPILOT_UPSTREAM:-$ROOT/../boxpilot}"
+TREE_FILE="$ROOT/crates/core/.upstream-tree"
+
+if [ ! -d "$UPSTREAM/.git" ]; then
+    exit 0
+fi
+
+UPSTREAM_DIRTY="$(git -C "$UPSTREAM" status --porcelain crates/core || true)"
+if [ -n "$UPSTREAM_DIRTY" ]; then
+    echo "pre-push: ../boxpilot/crates/core has uncommitted local changes." >&2
+    echo "  Commit them in ../boxpilot and run ./scripts/sync-core.sh (or sync-core.ps1) first," >&2
+    echo "  or bypass intentionally with git push --no-verify." >&2
+    exit 1
+fi
+
+CURRENT_TREE="$(git -C "$UPSTREAM" rev-parse HEAD:crates/core)"
+RECORDED_TREE="$(cat "$TREE_FILE" 2>/dev/null || true)"
+
+if [ "$CURRENT_TREE" != "$RECORDED_TREE" ]; then
+    echo "pre-push: ../boxpilot/crates/core has newer commits not yet synced into boxpilot-tui/crates/core." >&2
+    echo "  Run ./scripts/sync-core.sh (or pwsh scripts/sync-core.ps1), commit the update, and push again." >&2
+    exit 1
+fi
+
+LOCAL_CORE_DIRTY="$(git -C "$ROOT" status --porcelain crates/core || true)"
+if [ -n "$LOCAL_CORE_DIRTY" ]; then
+    echo "pre-push: crates/core has uncommitted modifications in boxpilot-tui." >&2
+    echo "  Commit crates/core changes so they are pushed together to GitHub." >&2
+    exit 1
+fi
