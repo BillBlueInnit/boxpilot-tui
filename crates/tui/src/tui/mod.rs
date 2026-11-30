@@ -1493,8 +1493,6 @@ pub fn edit_file_in_editor(terminal: &mut AppTerminal, engine: &Arc<Engine>, pat
         let mut parts = ed.split_whitespace();
         let bin = parts.next().unwrap_or("vi");
         Command::new(bin).args(parts).arg(path).status()
-    } else if cfg!(windows) {
-        Command::new("notepad").arg(path).status()
     } else {
         ["vim", "nvim", "nano", "vi"]
             .iter()

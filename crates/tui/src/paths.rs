@@ -1,4 +1,4 @@
-//! Data directory resolution, first-run state, and system binary discovery.
+//! Data directory resolution, first-run state, and system binary discovery on Linux & BSD.
 
 use std::path::{Path, PathBuf};
 
@@ -35,18 +35,13 @@ pub fn resolve_paths(cli_override: Option<&Path>) -> Paths {
 fn config_home() -> PathBuf {
     let home = || {
         std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
     };
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home().join(".config"))
-    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".config"))
 }
 
 pub fn is_initialized(paths: &Paths) -> bool {
@@ -64,16 +59,14 @@ pub fn clear_initialized(paths: &Paths) {
 
 /// Searches standard Linux/BSD binary locations and `$PATH` for a pre-installed `sing-box`.
 pub fn find_system_singbox(exclude: &Path) -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) { "sing-box.exe" } else { "sing-box" };
     let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/local/bin").join(bin_name),
-        PathBuf::from("/usr/bin").join(bin_name),
-        PathBuf::from("/bin").join(bin_name),
-        PathBuf::from("/opt/homebrew/bin").join(bin_name),
+        PathBuf::from("/usr/local/bin/sing-box"),
+        PathBuf::from("/usr/bin/sing-box"),
+        PathBuf::from("/bin/sing-box"),
     ];
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join(bin_name));
+            candidates.push(dir.join("sing-box"));
         }
     }
     candidates.into_iter().find(|p| p.is_file() && p != exclude)

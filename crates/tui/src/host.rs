@@ -3,10 +3,10 @@
 //! and SSH disconnects with zero resident `boxpilot-tui` memory overhead.
 
 use std::fs::{File, OpenOptions};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -90,43 +90,26 @@ pub fn running_pid(paths: &Paths) -> Option<u32> {
 }
 
 pub fn is_singbox_pid_alive(pid: u32) -> bool {
+    let sig = unsafe { libc::kill(pid as i32, 0) };
+    if sig != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
-        let sig = unsafe { libc::kill(pid as i32, 0) };
-        if sig != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
-            return false;
-        }
         if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
             return comm.contains("sing-box");
         }
         true
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
-        // FreeBSD / OpenBSD / NetBSD / macOS: check signal 0 + `ps` comm name
-        let sig = unsafe { libc::kill(pid as i32, 0) };
-        if sig != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EPERM) {
-                return false;
-            }
-        }
+        // FreeBSD / OpenBSD / NetBSD: verify process command name via `ps`
         Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
             .output()
             .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("sing-box"))
             .unwrap_or(true)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        let filter = format!("PID eq {pid}");
-        Command::new("tasklist")
-            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-            .creation_flags(boxpilot_core::sys::CREATE_NO_WINDOW)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("sing-box"))
-            .unwrap_or(false)
     }
 }
 
@@ -145,7 +128,6 @@ pub fn spawn_detached(paths: &Paths, core: &Path, config: &str) -> Result<()> {
     if !core.is_file() {
         bail!("sing-box binary not found at {}", core.display());
     }
-    // Stop any previous background instance cleanly before starting the new one.
     stop_detached(paths);
 
     let cfg_path = paths.config_file();
@@ -171,27 +153,13 @@ pub fn spawn_detached(paths: &Paths, core: &Path, config: &str) -> Result<()> {
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        unsafe {
-            cmd.pre_exec(|| {
-                // Create a new session so closing the TUI or SSH session never sends SIGHUP
-                // to sing-box (intentionally NO PR_SET_PDEATHSIG here).
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(
-            boxpilot_core::sys::CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-        );
+    unsafe {
+        cmd.pre_exec(|| {
+            // Create a new session so closing the TUI or SSH session never sends SIGHUP
+            // to sing-box (intentionally NO PR_SET_PDEATHSIG here).
+            let _ = libc::setsid();
+            Ok(())
+        });
     }
 
     let child = cmd.spawn().with_context(|| format!("spawn {}", core.display()))?;
@@ -207,34 +175,21 @@ pub fn stop_detached(paths: &Paths) {
         return;
     };
 
-    #[cfg(unix)]
-    {
-        // Ask gracefully with SIGTERM so TUN routes/rules are torn down cleanly.
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < deadline {
-            if !is_singbox_pid_alive(pid) {
-                let _ = std::fs::remove_file(&pid_file);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGKILL);
-        }
+    // Ask gracefully with SIGTERM so TUN routes/rules are torn down cleanly.
+    unsafe {
+        let _ = libc::kill(pid as i32, libc::SIGTERM);
     }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .creation_flags(boxpilot_core::sys::CREATE_NO_WINDOW)
-            .output();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !is_singbox_pid_alive(pid) {
+            let _ = std::fs::remove_file(&pid_file);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
-
+    unsafe {
+        let _ = libc::kill(pid as i32, libc::SIGKILL);
+    }
     let _ = std::fs::remove_file(&pid_file);
 }
 

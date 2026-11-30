@@ -74,7 +74,7 @@ cargo build --release -p boxpilot-tui
 | --- | --- |
 | `crates/core` | 自包含的 `boxpilot-core` 核心库（订阅转换、配置生成、规则集转换、Clash API、GeoIP、测速探针，以及后台独立宿主与 BSD 适配）。 |
 | `crates/tui` | 独立终端前端与 CLI 程序（初始化向导、数字快捷主控台、后台 `sing-box` 进程托管、Shell/Docker/开机服务集成、OSC 52 剪贴板与四语国际化）。 |
-| `scripts/sync-core.sh` / `.ps1` | 与同级 `../boxpilot/crates/core` 仓库进行三方合并同步的脚本，配合 `scripts/pre-push.hook` 钩子确保推送 GitHub 时 `crates/core` 始终保持同步提交。 |
+| `scripts/sync-core.sh` | 与同级 `../boxpilot/crates/core` 仓库进行三方合并同步的脚本，配合 `scripts/pre-push.hook` 钩子确保推送 GitHub 时 `crates/core` 始终保持同步提交。 |
 
 生成的配置面向 sing-box 1.12+（推荐 1.14）。运行完整单元测试与无头界面冒烟检查：
 

@@ -14,7 +14,7 @@ fi
 UPSTREAM_DIRTY="$(git -C "$UPSTREAM" status --porcelain crates/core || true)"
 if [ -n "$UPSTREAM_DIRTY" ]; then
     echo "pre-push: ../boxpilot/crates/core has uncommitted local changes." >&2
-    echo "  Commit them in ../boxpilot and run ./scripts/sync-core.sh (or sync-core.ps1) first," >&2
+    echo "  Commit them in ../boxpilot and run ./scripts/sync-core.sh first," >&2
     echo "  or bypass intentionally with git push --no-verify." >&2
     exit 1
 fi
@@ -24,7 +24,7 @@ RECORDED_TREE="$(cat "$TREE_FILE" 2>/dev/null || true)"
 
 if [ "$CURRENT_TREE" != "$RECORDED_TREE" ]; then
     echo "pre-push: ../boxpilot/crates/core has newer commits not yet synced into boxpilot-tui/crates/core." >&2
-    echo "  Run ./scripts/sync-core.sh (or pwsh scripts/sync-core.ps1), commit the update, and push again." >&2
+    echo "  Run ./scripts/sync-core.sh, commit the update, and push again." >&2
     exit 1
 fi
 

@@ -325,7 +325,7 @@ fi
 }
 
 fn shell_rc_targets() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) else {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
     let mut files = Vec::new();
@@ -785,23 +785,20 @@ pub fn install_self_binary(target: InstallTarget, create_bp_alias: bool, passwor
     match target {
         InstallTarget::HomeLocalBin => {
             let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow!("HOME is not set"))?;
             let bin_dir = home.join(".local").join("bin");
             std::fs::create_dir_all(&bin_dir)?;
-            let dest = bin_dir.join(if cfg!(windows) { "boxpilot-tui.exe" } else { "boxpilot-tui" });
+            let dest = bin_dir.join("boxpilot-tui");
             if exe != dest {
                 let tmp = bin_dir.join(".boxpilot-tui.tmp");
                 std::fs::copy(&exe, &tmp)?;
-                #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
                     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
                 }
                 std::fs::rename(&tmp, &dest)?;
             }
-            #[cfg(unix)]
             if create_bp_alias {
                 let alias = bin_dir.join("bp");
                 if !alias.exists() {

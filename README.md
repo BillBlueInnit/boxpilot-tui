@@ -74,7 +74,7 @@ cargo build --release -p boxpilot-tui
 | --- | --- |
 | `crates/core` | Self-contained `boxpilot-core` (converter, config builder, rule-set engine, Clash API client, GeoIP, speed probes, detached `CoreHost` & BSD support). |
 | `crates/tui` | Standalone TUI + CLI binary (`wizard`, Ratatui control console, detached `sing-box` supervisor, Shell/Docker/init helpers, OSC 52 clipboard, 4-language `i18n`). |
-| `scripts/sync-core.sh` / `.ps1` | 3-way `git merge-file` sync with a sibling `../boxpilot/crates/core` checkout; paired with `scripts/pre-push.hook` to ensure `crates/core` stays synchronized when pushing. |
+| `scripts/sync-core.sh` | 3-way `git merge-file` sync with a sibling `../boxpilot/crates/core` checkout; paired with `scripts/pre-push.hook` to ensure `crates/core` stays synchronized when pushing. |
 
 Generated configurations target sing-box 1.12+ (1.14 recommended). Run the test suite with:
 

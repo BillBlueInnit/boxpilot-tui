@@ -1,5 +1,8 @@
 //! `boxpilot-tui`: Headless sing-box proxy manager for Linux & BSD.
 
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+compile_error!("boxpilot-tui only supports Linux and BSD.");
+
 mod cli;
 mod clipboard;
 mod host;
