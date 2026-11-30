@@ -16,6 +16,8 @@ pub const TAG_PROBE: &str = "BoxPilot-probe";
 /// Number of concurrent probe selectors sharing the single internal `probe-in` port via `auth_user`.
 pub const PROBE_SLOTS: usize = 8;
 pub const PROBE_PASS: &str = "bp";
+/// Outbound `SO_MARK` set by `sing-box` when Linux `TProxy` is enabled so firewall rules bypass `sing-box` traffic.
+pub const TPROXY_BYPASS_MARK: u32 = 0x1ed4;
 const PROBE_INBOUND: &str = "probe-in";
 const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_PROBE, "GLOBAL", "REJECT", "DIRECT"];
 
@@ -499,6 +501,13 @@ fn build_inbounds(s: &Settings) -> Vec<Value> {
             tun["interface_name"] = json!("BoxPilot");
         }
         inbounds.push(tun);
+    } else if s.tproxy_enabled {
+        inbounds.push(json!({
+            "type": "tproxy",
+            "tag": "tproxy-in",
+            "listen": "::",
+            "listen_port": s.tproxy_port,
+        }));
     }
     inbounds
 }
@@ -626,13 +635,17 @@ fn build_route(s: &Settings, rs: &mut RuleSets, custom: Vec<Value>) -> Value {
             rules.push(json!({ "rule_set": [cn_ip], "outbound": TAG_DIRECT }));
         }
     }
-    json!({
+    let mut route = json!({
         "rules": rules,
         "final": if s.final_direct { TAG_DIRECT } else { TAG_PROXY },
         "auto_detect_interface": true,
         "find_process": true,
         "default_domain_resolver": { "server": "dns-direct" },
-    })
+    });
+    if s.tproxy_enabled && !s.tun_enabled {
+        route["default_mark"] = json!(TPROXY_BYPASS_MARK);
+    }
+    route
 }
 
 fn build_dns(s: &Settings, rs: &mut RuleSets, proxy_dns_sets: &[String]) -> Value {
@@ -1202,5 +1215,42 @@ DOMAIN-SUFFIX,paused.test,reject
         assert_eq!(rules[p_ai]["outbound"], "My AI");
         // Disabled group rules are omitted.
         assert!(pos("paused.test").is_none());
+    }
+
+    #[test]
+    fn tproxy_inbound_and_default_mark() {
+        let nodes = parse_subscription("ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@1.2.3.4:8388#US-1").unwrap();
+        let mut s = Settings::default();
+        s.tproxy_enabled = true;
+        s.tproxy_port = 7893;
+        s.tun_enabled = false;
+        let out = build_config(&BuildInput {
+            settings: &s,
+            groups: vec![NodeGroup { name: "Sub", nodes: &nodes.nodes }],
+            version: CoreVersion { major: 1, minor: 14, patch: 6 },
+            rule_set_dir: None,
+            providers: &[],
+            custom_groups: &[],
+        });
+        let inbounds = out.config["inbounds"].as_array().unwrap();
+        let tp = inbounds.iter().find(|i| i["tag"] == "tproxy-in").unwrap();
+        assert_eq!(tp["type"], "tproxy");
+        assert_eq!(tp["listen_port"], 7893);
+        assert_eq!(out.config["route"]["default_mark"], json!(TPROXY_BYPASS_MARK));
+
+        // TUN takes precedence if both were somehow true (`tun` and `tproxy` are mutually exclusive).
+        s.tun_enabled = true;
+        let out2 = build_config(&BuildInput {
+            settings: &s,
+            groups: vec![NodeGroup { name: "Sub", nodes: &nodes.nodes }],
+            version: CoreVersion { major: 1, minor: 14, patch: 6 },
+            rule_set_dir: None,
+            providers: &[],
+            custom_groups: &[],
+        });
+        let inbounds2 = out2.config["inbounds"].as_array().unwrap();
+        assert!(inbounds2.iter().any(|i| i["tag"] == "tun-in"));
+        assert!(!inbounds2.iter().any(|i| i["tag"] == "tproxy-in"));
+        assert!(out2.config["route"].get("default_mark").is_none());
     }
 }

@@ -44,8 +44,11 @@ fn config_home() -> PathBuf {
         .unwrap_or_else(|| home().join(".config"))
 }
 
+/// Returns `true` only after the First-Run Setup Wizard has completed (or `start`
+/// explicitly marked it). Notably does NOT check `settings.json`, because `Engine`
+/// writes initial `settings.json` (`clash_api_secret`, `probe_port`) at startup!
 pub fn is_initialized(paths: &Paths) -> bool {
-    paths.root.join(INIT_MARKER).is_file() || paths.settings_file().is_file()
+    paths.root.join(INIT_MARKER).is_file()
 }
 
 pub fn mark_initialized(paths: &Paths) {
@@ -81,5 +84,20 @@ mod tests {
         let tmp = std::env::temp_dir().join("boxpilot-tui-path-test");
         let paths = resolve_paths(Some(&tmp));
         assert_eq!(paths.root, tmp);
+    }
+
+    #[test]
+    fn settings_json_alone_does_not_skip_wizard() {
+        let tmp = std::env::temp_dir().join("boxpilot-tui-init-marker-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = Paths::at(tmp.clone());
+        paths.ensure().unwrap();
+        std::fs::write(paths.settings_file(), b"{}").unwrap();
+        assert!(!is_initialized(&paths));
+        mark_initialized(&paths);
+        assert!(is_initialized(&paths));
+        clear_initialized(&paths);
+        assert!(!is_initialized(&paths));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

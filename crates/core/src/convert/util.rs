@@ -34,9 +34,10 @@ pub fn pct_decode(s: &str) -> String {
         .into_owned()
 }
 
-/// Query strings use `+` for spaces in some generators.
+/// Percent-decodes URI query keys/values without corrupting literal `+` in base64 keys
+/// (such as REALITY `pbk`, WireGuard keys, or passwords).
 pub fn query_decode(s: &str) -> String {
-    pct_decode(&s.replace('+', " "))
+    pct_decode(s)
 }
 
 /// A share link split into its raw parts. Unlike `url::Url`, this accepts the
@@ -205,18 +206,34 @@ impl TlsOpts {
         if !self.alpn.is_empty() {
             tls.insert("alpn".into(), json!(self.alpn));
         }
-        let reality = self.reality_public_key.as_ref().filter(|k| !k.is_empty());
+        let reality = self
+            .reality_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                // sing-box decodes `reality.public_key` with base64.RawURLEncoding (`-_`, unpadded).
+                k.replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string()
+            });
         let fp = self
             .fingerprint
-            .as_ref()
-            .filter(|f| !f.is_empty() && f.as_str() != "none");
-        // REALITY requires uTLS; default to chrome when no fingerprint is given.
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty() && *f != "none");
+        // REALITY requires uTLS. Modern Xray v26.9.8+ REALITY servers (e.g. JustMySocks)
+        // reject ClientHellos missing the post-quantum `X25519MLKEM768` key share, which
+        // non-Chrome uTLS profiles (`firefox`, `safari`, `ios`, `randomized`, ...) omit.
         if fp.is_some() || reality.is_some() {
-            let fp = fp.cloned().unwrap_or_else(|| "chrome".into());
-            let fp = if fp == "random" || fp == "randomized" {
-                "randomized".to_string()
+            let fp = if reality.is_some() {
+                "chrome".to_string()
             } else {
-                fp
+                match fp.unwrap_or("chrome") {
+                    "random" | "randomized" => "randomized".to_string(),
+                    other => other.to_string(),
+                }
             };
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
         }
@@ -224,7 +241,8 @@ impl TlsOpts {
             let mut r = Map::new();
             r.insert("enabled".into(), json!(true));
             r.insert("public_key".into(), json!(pk));
-            if let Some(sid) = &self.reality_short_id {
+            let sid = self.reality_short_id.as_deref().map(str::trim).unwrap_or("");
+            if !sid.is_empty() {
                 r.insert("short_id".into(), json!(sid));
             }
             tls.insert("reality".into(), Value::Object(r));

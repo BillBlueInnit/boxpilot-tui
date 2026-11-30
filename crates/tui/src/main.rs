@@ -10,6 +10,7 @@ mod i18n;
 mod paths;
 mod self_update;
 mod server;
+mod tproxy;
 mod tui;
 
 use anyhow::Result;
@@ -18,6 +19,7 @@ use boxpilot_core::model::UpdateMode;
 
 use crate::cli::{
     CommandAction, ensure_system_core_fallback, parse_args, print_help, run_cli_command,
+    wipe_configuration,
 };
 use crate::host::DetachedCoreHost;
 use crate::i18n::set_language;
@@ -45,6 +47,27 @@ fn main() -> Result<()> {
     }
 
     let paths = resolve_paths(cli.data_dir.as_deref());
+
+    if let CommandAction::Reset { purge_core } = cli.action {
+        let had_core = paths.default_core_path().is_file();
+        wipe_configuration(&paths, purge_core);
+        if purge_core {
+            println!("Reset complete: stopped sing-box and removed {}", paths.root.display());
+        } else {
+            println!(
+                "Reset complete: wiped all configuration files in {}{}.",
+                paths.root.display(),
+                if had_core { " (kept downloaded sing-box core; pass `reset --all` to remove it too)" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+
+    if cli.action == CommandAction::Wizard {
+        // `--init` / `--wizard` resets configuration first, then opens the setup wizard fresh.
+        wipe_configuration(&paths, false);
+    }
+
     let first_run = !is_initialized(&paths);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -73,7 +96,7 @@ fn main() -> Result<()> {
             engine.clone().startup_headless(!first_run);
             runtime.block_on(async {
                 tokio::task::block_in_place(|| {
-                    tui::run_interactive(engine, events, false, cli.skip_wizard)
+                    tui::run_interactive(engine, events, first_run, cli.skip_wizard)
                 })
             })?;
         }

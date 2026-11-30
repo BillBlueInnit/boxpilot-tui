@@ -249,6 +249,9 @@ pub struct Settings {
     pub tun_stack: TunStack,
     pub tun_strict_route: bool,
     pub tun_mtu: u32,
+    /// Linux kernel TProxy transparent proxy (mutually exclusive with `tun_enabled`).
+    pub tproxy_enabled: bool,
+    pub tproxy_port: u16,
     /// UDP (games, calls, QUIC) through the proxy; off sends it direct.
     pub proxy_udp: bool,
     /// Reject QUIC so apps fall back to TCP (HTTP/3 over a weak UDP path stalls).
@@ -354,6 +357,8 @@ impl Default for Settings {
             tun_stack: TunStack::Mixed,
             tun_strict_route: true,
             tun_mtu: 9000,
+            tproxy_enabled: false,
+            tproxy_port: 7893,
             mode: ProxyMode::Rule,
             dns_remote: "https://1.1.1.1/dns-query".into(),
             dns_direct: "https://223.5.5.5/dns-query".into(),

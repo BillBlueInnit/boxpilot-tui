@@ -1,5 +1,5 @@
 //! Ratatui rendering for the compact status header, numbered main console,
-//! and interactive sub-screens.
+//! localized sub-screens, and auto-wrapping high-contrast shortcut footer.
 
 use boxpilot_core::model::{AutoStrategy, LOCAL_NODES_NAME, ProxyMode};
 use boxpilot_core::process::LogLevel;
@@ -15,20 +15,31 @@ use ratatui::{
 
 use crate::host::running_pid;
 use crate::server::{
-    DockerProxyState, TuiRulePreset, active_preset, detect_init_system, docker_proxy_state,
-    has_bp_alias, is_boot_service_enabled, is_installed_in_path, is_shell_proxy_enabled,
+    DockerProxyState, FallbackPolicy, TuiRulePreset, active_preset, detect_init_system,
+    docker_proxy_state, has_bp_alias, is_boot_service_enabled, is_installed_in_path,
+    is_shell_proxy_enabled,
 };
 use crate::t;
+use crate::tproxy::{TransparentMode, is_tproxy_supported};
 use crate::tui::wizard::{centered_rect, draw_password_modal};
-use crate::tui::{App, Modal, Screen, active_preset_label};
+use crate::tui::{App, Modal, Screen, active_fallback_short, active_preset_label};
+
+const LABEL_FG: Color = Color::Indexed(250);
+const MUTED_FG: Color = Color::Indexed(248);
+const HINT_TEXT_FG: Color = Color::Indexed(253);
+const HINT_KEY_FG: Color = Color::LightCyan;
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    let hint = footer_hint_for(app.screen);
+    let hint_lines = styled_hint_lines(hint, frame.area().width.saturating_sub(2));
+    let footer_h = (hint_lines.len() as u16) + u16::from(app.toast.is_some());
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(5),
-            Constraint::Min(10),
-            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(footer_h.max(1)),
         ])
         .split(frame.area());
 
@@ -44,10 +55,92 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Screen::Settings => draw_settings(frame, app, chunks[1]),
         Screen::Logs => draw_logs(frame, app, chunks[1]),
     }
-    draw_footer(frame, app, chunks[2]);
+    draw_footer(frame, app, hint_lines, chunks[2]);
 
     if let Some(modal) = &app.modal {
         draw_modal(frame, modal);
+    }
+}
+
+fn footer_hint_for(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Main => t!("hint.main"),
+        Screen::Nodes => t!("hint.nodes"),
+        Screen::Subs => t!("hint.subs"),
+        Screen::Rules => t!("hint.rules"),
+        Screen::Logs => t!("hint.logs"),
+        _ => t!("hint.list"),
+    }
+}
+
+/// Parses `[Key] Action  [Key2] Action2` into bright high-contrast spans (`[Key]` in bold LightCyan,
+/// `Action` in bright near-white) and wraps cleanly at token boundaries so the footer never clips.
+pub fn styled_hint_lines(hint: &str, max_width: u16) -> Vec<Line<'static>> {
+    let limit = (max_width as usize).max(28);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut cur_w: usize = 1;
+
+    for token in hint.split("  ").map(str::trim).filter(|s| !s.is_empty()) {
+        let token_w = display_width(token);
+        let sep_w = if cur_spans.len() > 1 { 2 } else { 0 };
+        if cur_spans.len() > 1 && cur_w + sep_w + token_w > limit {
+            lines.push(Line::from(cur_spans));
+            cur_spans = vec![Span::raw(" ")];
+            cur_w = 1;
+        } else if cur_spans.len() > 1 {
+            cur_spans.push(Span::raw("  "));
+            cur_w += 2;
+        }
+
+        if let Some(close) = token.find(']')
+            && token.starts_with('[')
+        {
+            let (key_part, desc_part) = token.split_at(close + 1);
+            cur_spans.push(Span::styled(
+                key_part.to_string(),
+                Style::default().fg(HINT_KEY_FG).add_modifier(Modifier::BOLD),
+            ));
+            if !desc_part.is_empty() {
+                cur_spans.push(Span::styled(
+                    desc_part.to_string(),
+                    Style::default().fg(HINT_TEXT_FG),
+                ));
+            }
+        } else {
+            cur_spans.push(Span::styled(
+                token.to_string(),
+                Style::default().fg(HINT_TEXT_FG),
+            ));
+        }
+        cur_w += token_w;
+    }
+
+    if cur_spans.len() > 1 || lines.is_empty() {
+        lines.push(Line::from(cur_spans));
+    }
+    lines
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0x303E).contains(&u)
+        || (0x3040..=0xA4CF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE10..=0xFE6F).contains(&u)
+        || (0xFF01..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+    {
+        2
+    } else {
+        1
     }
 }
 
@@ -63,7 +156,7 @@ fn draw_status_header(frame: &mut Frame, app: &App, area: Rect) {
         (CoreStatus::Stopping, _) => (format!("◐ {}", t!("status.stopping")), Color::Yellow),
         (CoreStatus::Failed(_), _) => (format!("✖ {}", t!("status.failed")), Color::Red),
         (CoreStatus::Stopped, Some(p)) => (format!("● {} (PID {p})", t!("status.running")), Color::Green),
-        (CoreStatus::Stopped, None) => (format!("○ {}", t!("status.stopped")), Color::DarkGray),
+        (CoreStatus::Stopped, None) => (format!("○ {}", t!("status.stopped")), LABEL_FG),
     };
 
     let mode_text = match s.mode {
@@ -93,39 +186,58 @@ fn draw_status_header(frame: &mut Frame, app: &App, area: Rect) {
     let boot_on = is_boot_service_enabled();
 
     let line1 = Line::from(vec![
-        Span::styled(" ", Style::default()),
+        Span::raw(" "),
         Span::styled(badge, Style::default().fg(badge_color).add_modifier(Modifier::BOLD)),
         Span::raw("   "),
-        Span::styled(format!("{}: ", t!("hdr.mode")), Style::default().fg(Color::DarkGray)),
-        Span::styled(format!("[{mode_text}]"), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{}: ", t!("hdr.mode")), Style::default().fg(LABEL_FG)),
+        Span::styled(format!("[{mode_text}]"), Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
         Span::raw("   "),
-        Span::styled(format!("{}: ", t!("hdr.node")), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{}: ", t!("hdr.node")), Style::default().fg(LABEL_FG)),
         Span::styled(active_node, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::raw("   "),
         Span::styled(
             format!("↑ {}/s  ↓ {}/s", fmt_bytes(app.traffic.up), fmt_bytes(app.traffic.down)),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(Color::Indexed(252)),
         ),
     ]);
 
     let pill = |label: &str, on: bool| -> Vec<Span<'static>> {
         vec![
-            Span::styled(format!("{label}: "), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("{label}: "), Style::default().fg(LABEL_FG)),
             Span::styled(
                 if on { t!("status.on") } else { t!("status.off") }.to_string(),
-                Style::default().fg(if on { Color::Green } else { Color::DarkGray }),
+                Style::default().fg(if on { Color::Green } else { MUTED_FG }).add_modifier(if on {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
             ),
             Span::raw("   "),
         ]
     };
 
+    let (tp_text, tp_col) = match TransparentMode::from_settings(&s) {
+        TransparentMode::Tproxy => (format!("TProxy (:{} )", s.tproxy_port).replace(" )", ")"), Color::Green),
+        TransparentMode::Tun => ("TUN".to_string(), Color::Green),
+        TransparentMode::Off => (t!("status.off").to_string(), MUTED_FG),
+    };
+
     let mut line2_spans = vec![
         Span::raw(" "),
-        Span::styled(format!("{}: ", t!("hdr.port")), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!("{}: ", t!("hdr.port")), Style::default().fg(LABEL_FG)),
         Span::styled(format!("{listen_host}:{}", s.mixed_port), Style::default().fg(Color::Yellow)),
         Span::raw("   "),
+        Span::styled(format!("{}: ", t!("hdr.tp")), Style::default().fg(LABEL_FG)),
+        Span::styled(
+            tp_text,
+            Style::default().fg(tp_col).add_modifier(if tp_col == Color::Green {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        ),
+        Span::raw("   "),
     ];
-    line2_spans.extend(pill("TUN", s.tun_enabled));
     line2_spans.extend(pill(t!("hdr.shell"), shell_on));
     match docker_state {
         DockerProxyState::Enabled(_) => line2_spans.extend(pill(t!("hdr.docker"), true)),
@@ -133,32 +245,35 @@ fn draw_status_header(frame: &mut Frame, app: &App, area: Rect) {
         DockerProxyState::Unavailable => {}
     }
     line2_spans.extend(pill(t!("hdr.boot"), boot_on));
-    line2_spans.push(Span::styled(core_ver, Style::default().fg(Color::DarkGray)));
+    line2_spans.push(Span::styled(core_ver, Style::default().fg(LABEL_FG)));
 
     let line3 = if let CoreStatus::Failed(err) = &status {
         Line::from(Span::styled(format!(" Error: {err}"), Style::default().fg(Color::Red)))
     } else {
         Line::from(vec![
-            Span::styled(" Preset: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(active_preset_label(&app.engine), Style::default().fg(Color::Cyan)),
+            Span::styled(format!(" {}: ", t!("hdr.preset")), Style::default().fg(LABEL_FG)),
+            Span::styled(active_preset_label(&app.engine), Style::default().fg(Color::LightCyan)),
+            Span::raw("   "),
+            Span::styled(format!("{}: ", t!("hdr.fallback")), Style::default().fg(LABEL_FG)),
+            Span::styled(active_fallback_short(&app.engine), Style::default().fg(Color::Yellow)),
             Span::raw("   "),
             Span::styled(
-                format!(
-                    "Nodes: {} ({} subs)",
+                t!(
+                    "hdr.nodes_summary",
                     app.engine.total_nodes(),
                     app.engine.subscriptions().len()
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(LABEL_FG),
             ),
         ])
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue))
+        .border_style(Style::default().fg(Color::Cyan))
         .title(Span::styled(
             format!(" BoxPilot TUI v{} ", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
         ));
     frame.render_widget(Paragraph::new(vec![line1, Line::from(line2_spans), line3]).block(block), area);
 }
@@ -172,15 +287,15 @@ fn draw_main_menu(frame: &mut Frame, app: &App, area: Rect) {
             t!("menu.1.desc"),
             if running { Color::Yellow } else { Color::Green },
         ),
-        ('2', t!("menu.2"), t!("menu.2.desc"), Color::Cyan),
-        ('3', t!("menu.3"), t!("menu.3.desc"), Color::Cyan),
-        ('4', t!("menu.4"), t!("menu.4.desc"), Color::Cyan),
-        ('5', t!("menu.5"), t!("menu.5.desc"), Color::Cyan),
-        ('6', t!("menu.6"), t!("menu.6.desc"), Color::Cyan),
-        ('7', t!("menu.7"), t!("menu.7.desc"), Color::Cyan),
-        ('8', t!("menu.8"), t!("menu.8.desc"), Color::Cyan),
-        ('9', t!("menu.9"), t!("menu.9.desc"), Color::Cyan),
-        ('0', t!("menu.0"), t!("menu.0.desc"), Color::Gray),
+        ('2', t!("menu.2"), t!("menu.2.desc"), Color::LightCyan),
+        ('3', t!("menu.3"), t!("menu.3.desc"), Color::LightCyan),
+        ('4', t!("menu.4"), t!("menu.4.desc"), Color::LightCyan),
+        ('5', t!("menu.5"), t!("menu.5.desc"), Color::LightCyan),
+        ('6', t!("menu.6"), t!("menu.6.desc"), Color::LightCyan),
+        ('7', t!("menu.7"), t!("menu.7.desc"), Color::LightCyan),
+        ('8', t!("menu.8"), t!("menu.8.desc"), Color::LightCyan),
+        ('9', t!("menu.9"), t!("menu.9.desc"), Color::LightCyan),
+        ('0', t!("menu.0"), t!("menu.0.desc"), Color::Indexed(250)),
     ];
 
     let items: Vec<ListItem> = entries
@@ -188,10 +303,11 @@ fn draw_main_menu(frame: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .map(|(i, (key, title, desc, color))| {
             let selected = i == app.main_cursor;
+            let padded_title = pad_display(title, 34);
             if selected {
                 ListItem::new(Line::from(vec![
                     Span::styled(
-                        format!(" ▸ [{key}] {title:<30} "),
+                        format!(" ▸ [{key}] {padded_title} "),
                         Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!(" {desc}"), Style::default().fg(Color::White)),
@@ -199,8 +315,8 @@ fn draw_main_menu(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("   [{key}] "), Style::default().fg(*color).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{title:<30} "), Style::default().fg(Color::White)),
-                    Span::styled(format!(" {desc}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{padded_title} "), Style::default().fg(Color::White)),
+                    Span::styled(format!(" {desc}"), Style::default().fg(LABEL_FG)),
                 ]))
             }
         })
@@ -212,12 +328,21 @@ fn draw_main_menu(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(List::new(items).block(block), area);
 }
 
+fn pad_display(s: &str, target_cols: usize) -> String {
+    let w = display_width(s);
+    if w >= target_cols {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(target_cols - w))
+    }
+}
+
 fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
     let groups = app.visible_groups();
     if groups.is_empty() {
         let block = Block::default().borders(Borders::ALL).title(format!(" {} ", t!("menu.3")));
         frame.render_widget(
-            Paragraph::new("\n  No nodes available yet. Press Esc and open [4] Subscriptions to import one.")
+            Paragraph::new(format!("\n  {}", t!("nodes.empty")))
                 .style(Style::default().fg(Color::Yellow))
                 .block(block),
             area,
@@ -244,7 +369,7 @@ fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
     let tabs = Tabs::new(tab_titles)
         .block(Block::default().borders(Borders::ALL).title(" Groups "))
         .select(app.group_idx.min(groups.len() - 1))
-        .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        .highlight_style(Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD));
     frame.render_widget(tabs, chunks[0]);
 
     let s = app.engine.settings();
@@ -265,8 +390,8 @@ fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
         format!("   |   Filter: `{}`", app.node_filter)
     };
     frame.render_widget(
-        Paragraph::new(format!(" Auto Strategy [a]: {strat_label}   |   Region [g]: {region}{filter_info}"))
-            .style(Style::default().fg(Color::Gray)),
+        Paragraph::new(t!("nodes.bar", strat_label, region, filter_info))
+            .style(Style::default().fg(Color::Indexed(252))),
         chunks[1],
     );
 
@@ -303,11 +428,11 @@ fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
                     None => ("timeout".into(), Color::Red),
                 }
             } else {
-                ("-".into(), Color::DarkGray)
+                ("-".into(), LABEL_FG)
             };
 
             let speed_str = if app.engine.is_speed_testing(&m.name) {
-                " [testing speed…]".to_string()
+                " [testing…]".to_string()
             } else if let Some(sp) = app.engine.speed(&m.name).and_then(|r| r.bytes_per_sec) {
                 format!(" [{}/s]", fmt_bytes(sp))
             } else {
@@ -315,7 +440,7 @@ fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
             };
 
             let row_text = format!(
-                " {} {} {:<4} {:<38} {:<10} {:>8}{}",
+                " {} {} {:<4} {:<38} {:<11} {:>8}{}",
                 if selected { "▸" } else { " " },
                 mark,
                 cc,
@@ -333,16 +458,16 @@ fn draw_nodes(frame: &mut Frame, app: &App, area: Rect) {
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("   {mark} "),
-                        Style::default().fg(if active { Color::Green } else { Color::DarkGray }),
+                        Style::default().fg(if active { Color::Green } else { LABEL_FG }),
                     ),
-                    Span::styled(format!("{cc:<4} "), Style::default().fg(Color::Blue)),
+                    Span::styled(format!("{cc:<4} "), Style::default().fg(Color::LightBlue)),
                     Span::styled(
                         format!("{:<38} ", truncate_str(&m.name, 38)),
                         Style::default().fg(if active { Color::Green } else { Color::White }),
                     ),
-                    Span::styled(format!("{:<10} ", m.protocol), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("{:<11} ", m.protocol), Style::default().fg(LABEL_FG)),
                     Span::styled(format!("{lat_str:>8}"), Style::default().fg(lat_col)),
-                    Span::styled(speed_str, Style::default().fg(Color::Magenta)),
+                    Span::styled(speed_str, Style::default().fg(Color::LightMagenta)),
                 ]))
             }
         })
@@ -362,8 +487,8 @@ fn draw_subs(frame: &mut Frame, app: &App, area: Rect) {
         .title(format!(" {} ({}) ", t!("menu.4"), subs.len()));
     if subs.is_empty() {
         frame.render_widget(
-            Paragraph::new("\n  No subscriptions yet.\n  Press [a] to add a subscription URL, or [n] to paste share links.")
-                .style(Style::default().fg(Color::Gray))
+            Paragraph::new(format!("\n  {}", t!("subs.empty")))
+                .style(Style::default().fg(Color::Indexed(252)))
                 .block(block),
             area,
         );
@@ -432,11 +557,11 @@ fn draw_local_nodes(frame: &mut Frame, app: &App, area: Rect) {
     let nodes = app.engine.nodes(boxpilot_core::model::LOCAL_NODES_ID);
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" Local Nodes ({}) — [a] Add  [y] Copy Link  [d] Delete  [Esc] Back ", nodes.len()));
+        .title(format!(" Local Nodes ({}) ", nodes.len()));
     if nodes.is_empty() {
         frame.render_widget(
-            Paragraph::new("\n  No local nodes. Press [a] to paste share links.")
-                .style(Style::default().fg(Color::Gray))
+            Paragraph::new(format!("\n  {}", t!("local.empty")))
+                .style(Style::default().fg(Color::Indexed(252)))
                 .block(block),
             area,
         );
@@ -463,58 +588,101 @@ fn draw_local_nodes(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_rules(frame: &mut Frame, app: &App, area: Rect) {
     let s = app.engine.settings();
     let cur_preset = active_preset(&app.engine);
+    let cur_fallback = FallbackPolicy::from_settings(&s);
     let custom_count = app.engine.custom_rules_parsed().len();
     let providers = app.engine.rule_providers();
 
-    let radio = |p: TuiRulePreset| if cur_preset == Some(p) { "(●)" } else { "( )" };
+    let pradio = |p: TuiRulePreset| if cur_preset == p { "(●)" } else { "( )" };
+    let fradio = |f: FallbackPolicy| if cur_fallback == f { "(●)" } else { "( )" };
     let chk = |on: bool| if on { "[✓]" } else { "[ ]" };
 
-    let mut rows: Vec<(String, bool)> = vec![
-        (format!("[1] {} {} — {}", radio(TuiRulePreset::ServerDevOps), t!("preset.server"), t!("preset.server.desc")), false),
-        (format!("[2] {} {} — {}", radio(TuiRulePreset::Daily), t!("preset.daily"), t!("preset.daily.desc")), false),
-        (format!("[3] {} {} — {}", radio(TuiRulePreset::MinimalBypassCn), t!("preset.minimal"), t!("preset.minimal.desc")), false),
-        (format!("{} Bypass Mainland China (geosite-cn & geoip-cn -> direct)", chk(s.bypass_cn)), false),
-        (format!("{} Block Ads (geosite-category-ads-all -> reject)", chk(s.block_ads)), false),
+    // Each entry: `(Option<&str section_banner>, row_text, has_error)`
+    let mut rows: Vec<(Option<&str>, String, bool)> = vec![
         (
-            format!(
-                "Fallback for Unmatched Traffic: [{}]",
-                if s.final_direct { "DIRECT (Server Safe)" } else { "PROXY" }
-            ),
+            Some(t!("rules.sec.preset")),
+            format!("[1] {} {} — {}", pradio(TuiRulePreset::ServerDevOps), t!("preset.server"), t!("preset.server.desc")),
             false,
         ),
-        (format!("» Edit CustomRule.list in $EDITOR ({custom_count} active rule lines)"), false),
-        ("» Import External Rule-Set (.srs / .json / Clash YAML / ACL4SSR .list)".into(), false),
+        (
+            None,
+            format!("[2] {} {} — {}", pradio(TuiRulePreset::Daily), t!("preset.daily"), t!("preset.daily.desc")),
+            false,
+        ),
+        (
+            None,
+            format!("[3] {} {} — {}", pradio(TuiRulePreset::CustomOnly), t!("preset.custom"), t!("preset.custom.desc")),
+            false,
+        ),
+        (
+            Some(t!("rules.sec.fallback")),
+            format!("[f] {} {}", fradio(FallbackPolicy::BypassCn), t!("fallback.bypass_cn")),
+            false,
+        ),
+        (
+            None,
+            format!("    {} {}", fradio(FallbackPolicy::DirectOnly), t!("fallback.direct")),
+            false,
+        ),
+        (
+            None,
+            format!("    {} {}", fradio(FallbackPolicy::ProxyAll), t!("fallback.proxy")),
+            false,
+        ),
+        (None, format!("{} {}", chk(s.block_ads), t!("rules.ads")), false),
+        (None, t!("rules.edit_custom", custom_count), false),
+        (None, t!("rules.import_set").to_string(), false),
     ];
 
     for p in &providers {
         let state = if p.enabled { "[✓]" } else { "[ ]" };
-        let err = p.last_error.as_deref().map(|e| format!(" (ERR: {})", truncate_str(e, 24))).unwrap_or_default();
+        let err = p
+            .last_error
+            .as_deref()
+            .map(|e| format!(" (ERR: {})", truncate_str(e, 24)))
+            .unwrap_or_default();
+        let desc = if p.description.is_empty() {
+            truncate_str(&p.source, 36)
+        } else {
+            p.description.clone()
+        };
         rows.push((
+            None,
             format!(
-                "  {state} Rule-Set: {:<24} -> [{:<6}]  ({}){err}",
-                truncate_str(&p.name, 24),
-                p.target,
-                if p.description.is_empty() { truncate_str(&p.source, 36) } else { p.description.clone() },
+                "  {state} {}{err}",
+                t!(
+                    "rules.provider_item",
+                    pad_display(&truncate_str(&p.name, 22), 22),
+                    format!("{:<6}", p.target),
+                    desc
+                )
             ),
             p.last_error.is_some(),
         ));
     }
 
+    // Build visual lines while tracking exact visual index of `app.rules_cursor` so scrolling stays 100% accurate.
+    let mut visual: Vec<ListItem> = Vec::new();
+    let mut cursor_visual_idx = 0usize;
+    for (i, (banner, text, has_err)) in rows.into_iter().enumerate() {
+        if let Some(hdr) = banner {
+            visual.push(ListItem::new(Line::from(Span::styled(
+                format!("   {hdr}"),
+                Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
+            ))));
+        }
+        if i == app.rules_cursor {
+            cursor_visual_idx = visual.len();
+        }
+        let prefix = if i == app.rules_cursor { " ▸ " } else { "   " };
+        visual.push(row_item(i == app.rules_cursor, format!("{prefix}{text}"), has_err));
+    }
+
     let visible_h = area.height.saturating_sub(2) as usize;
-    let offset = scroll_offset(app.rules_cursor, visible_h);
-    let items: Vec<ListItem> = rows
-        .into_iter()
-        .enumerate()
-        .skip(offset)
-        .take(visible_h.max(1))
-        .map(|(i, (text, has_err))| {
-            let prefix = if i == app.rules_cursor { " ▸ " } else { "   " };
-            row_item(i == app.rules_cursor, format!("{prefix}{text}"), has_err)
-        })
-        .collect();
+    let offset = scroll_offset(cursor_visual_idx, visible_h);
+    let shown: Vec<ListItem> = visual.into_iter().skip(offset).take(visible_h.max(1)).collect();
 
     frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(format!(" {} ", t!("menu.5")))),
+        List::new(shown).block(Block::default().borders(Borders::ALL).title(format!(" {} ", t!("menu.5")))),
         area,
     );
 }
@@ -524,49 +692,66 @@ fn draw_intake(frame: &mut Frame, app: &App, area: Rect) {
     let shell_on = is_shell_proxy_enabled(app.engine.paths());
     let docker = docker_proxy_state();
     let tun_ok = app.engine.tun_permitted();
+    let tp_mode = TransparentMode::from_settings(&s);
+    let tproxy_ok = is_tproxy_supported();
+
+    let radio = |on: bool, avail: bool| {
+        if !avail {
+            "(-)"
+        } else if on {
+            "(●)"
+        } else {
+            "( )"
+        }
+    };
     let chk = |on: bool| if on { "[✓]" } else { "[ ]" };
 
     let docker_label = match docker {
-        DockerProxyState::Enabled(url) => format!("[✓] Docker Daemon Proxy (active: {url})"),
-        DockerProxyState::Disabled => "[ ] Docker Daemon Proxy (writes /etc/systemd/system/docker.service.d/boxpilot-proxy.conf)".into(),
-        DockerProxyState::Unavailable => "[-] Docker Daemon Proxy (systemd docker.service not detected)".into(),
+        DockerProxyState::Enabled(url) => format!("[✓] {}", t!("intake.docker.on", url)),
+        DockerProxyState::Disabled => format!("[ ] {}", t!("intake.docker.off")),
+        DockerProxyState::Unavailable => format!("[-] {}", t!("intake.docker.na")),
     };
 
-    let rows = [
-        format!(
-            "{} Smart Shell Proxy Auto-Injection (~/.bashrc, ~/.zshrc, ~/.profile — active only when sing-box runs)",
-            chk(shell_on)
+    let priv_label = if tun_ok { t!("tp.priv.ok") } else { t!("tp.priv.need") };
+
+    let rows: [(Option<&str>, String); 8] = [
+        (
+            Some(t!("intake.sec.tp")),
+            format!("{} {}", radio(tp_mode == TransparentMode::Tproxy, tproxy_ok), t!("tp.tproxy")),
         ),
-        format!(
-            "» Copy `export http_proxy=http://127.0.0.1:{}` Commands to Clipboard (OSC 52 over SSH)",
-            s.mixed_port
+        (
+            None,
+            format!(
+                "{} {}",
+                radio(tp_mode == TransparentMode::Tun, true),
+                t!("tp.tun", s.tun_stack.as_str(), priv_label)
+            ),
         ),
-        docker_label,
-        format!(
-            "{} Global TUN Transparent Proxy (stack: {}, privilege: {})",
-            chk(s.tun_enabled),
-            s.tun_stack.as_str(),
-            if tun_ok { "granted" } else { "needs grant" }
+        (
+            None,
+            format!("{} {}", radio(tp_mode == TransparentMode::Off, true), t!("tp.off")),
         ),
-        format!(
-            "» Grant TUN Privilege to sing-box Binary ({})",
-            if tun_ok { "already granted ✓" } else { "setcap / setuid via sudo" }
+        (
+            Some(t!("intake.sec.env")),
+            format!("{} {}", chk(shell_on), t!("intake.shell")),
         ),
-        format!(
-            "{} Allow LAN Connections (listen on 0.0.0.0:{})",
-            chk(s.allow_lan),
-            s.mixed_port
-        ),
+        (None, t!("intake.copy_env", s.mixed_port)),
+        (None, docker_label),
+        (None, t!("intake.grant_tun", priv_label)),
+        (None, format!("{} {}", chk(s.allow_lan), t!("intake.lan", s.mixed_port))),
     ];
 
-    let items: Vec<ListItem> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let prefix = if i == app.intake_cursor { " ▸ " } else { "   " };
-            row_item(i == app.intake_cursor, format!("{prefix}{text}"), false)
-        })
-        .collect();
+    let mut items = Vec::new();
+    for (i, (banner, text)) in rows.into_iter().enumerate() {
+        if let Some(hdr) = banner {
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("   {hdr}"),
+                Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
+            ))));
+        }
+        let prefix = if i == app.intake_cursor { " ▸ " } else { "   " };
+        items.push(row_item(i == app.intake_cursor, format!("{prefix}{text}"), false));
+    }
 
     frame.render_widget(
         List::new(items).block(Block::default().borders(Borders::ALL).title(format!(" {} ", t!("menu.6")))),
@@ -582,7 +767,7 @@ fn draw_core_service(frame: &mut Frame, app: &App, area: Rect) {
         .core_version()
         .map(|v| v.to_string())
         .unwrap_or_else(|| t!("hdr.core_missing").to_string());
-    let init = detect_init_system().map(|i| i.label()).unwrap_or("none");
+    let init = detect_init_system().map(|i| i.label()).unwrap_or(t!("status.na"));
     let boot = is_boot_service_enabled();
 
     let chunks = Layout::default()
@@ -615,37 +800,33 @@ fn draw_core_service(frame: &mut Frame, app: &App, area: Rect) {
                     " sing-box: {ver}  ({}) {dl_note}",
                     app.engine.core_path().display()
                 ))
-                .block(Block::default().borders(Borders::ALL).title(" Core Binary ")),
+                .block(Block::default().borders(Borders::ALL).title(t!("core.box_title"))),
                 chunks[0],
             );
         }
     }
 
+    let chk = |on: bool| if on { "[✓]" } else { "[ ]" };
+    let yn = |on: bool| if on { t!("common.yes") } else { t!("common.no") };
     let rows = [
-        "» Download / Update Latest Official sing-box from GitHub".into(),
-        "» Check for sing-box Core Updates".into(),
-        "» Auto-Detect Pre-Installed System sing-box (/usr/local/bin, /usr/bin, $PATH)".into(),
-        format!(
-            "Custom sing-box Path: {}",
-            if s.core_path.is_empty() { "(managed default)" } else { &s.core_path }
+        t!("core.download").to_string(),
+        format!("{} {}", chk(s.core_prerelease), t!("core.prerelease")),
+        t!("core.check").to_string(),
+        t!("core.detect").to_string(),
+        t!(
+            "core.custom_path",
+            if s.core_path.is_empty() { t!("core.managed_default") } else { &s.core_path }
         ),
-        format!(
-            "GitHub Download Mirror: {}",
-            if s.github_mirror.is_empty() { "(direct)" } else { &s.github_mirror }
+        t!(
+            "core.mirror",
+            if s.github_mirror.is_empty() { t!("core.direct") } else { &s.github_mirror }
         ),
-        format!(
-            "[{}] Boot Autostart Service ({init})",
-            if boot { "✓" } else { " " }
-        ),
-        format!(
-            "» Install boxpilot-tui to PATH + Create `bp` Alias (installed: {}, bp: {})",
-            if is_installed_in_path() { "yes" } else { "no" },
-            if has_bp_alias() { "yes" } else { "no" }
-        ),
-        format!(
-            "» Check / Install boxpilot-tui Self-Update ({})",
+        format!("{} {}", chk(boot), t!("core.boot", init)),
+        t!("core.install_path", yn(is_installed_in_path()), yn(has_bp_alias())),
+        t!(
+            "core.self_update",
             if app.self_update_status.is_empty() {
-                format!("current v{}", env!("CARGO_PKG_VERSION"))
+                format!("v{}", env!("CARGO_PKG_VERSION"))
             } else {
                 app.self_update_status.clone()
             }
@@ -669,22 +850,23 @@ fn draw_core_service(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let s = app.engine.settings();
-    let chk = |on: bool| if on { "ON" } else { "OFF" };
+    let chk = |on: bool| if on { t!("status.on") } else { t!("status.off") };
     let rows = [
-        format!("Mixed Port (HTTP & SOCKS5):   {}", s.mixed_port),
-        format!("Clash API Controller Port:    {}", s.clash_api_port),
-        format!("UDP Through Proxy:            {}", chk(s.proxy_udp)),
-        format!("Block QUIC (Force HTTP/2):    {}", chk(s.block_quic)),
-        format!("TUN Stack:                    {}", s.tun_stack.as_str()),
-        format!("TUN Strict Route:             {}", chk(s.tun_strict_route)),
-        format!("TUN MTU:                      {}", s.tun_mtu),
-        format!("Remote DNS (Proxy):           {}", s.dns_remote),
-        format!("Direct DNS (Domestic):        {}", s.dns_direct),
-        format!("FakeIP DNS:                   {}", chk(s.fake_ip)),
-        format!("IPv6 Support:                 {}", chk(s.ipv6)),
-        format!("Interface Language:           {}", s.language.native_name()),
-        "» Re-run First-Run Setup Wizard".into(),
-        format!("» Reset All Configuration & Data ({})", app.engine.paths().root.display()),
+        t!("set.mixed_port", s.mixed_port),
+        t!("set.tproxy_port", s.tproxy_port),
+        t!("set.api_port", s.clash_api_port),
+        t!("set.udp", chk(s.proxy_udp)),
+        t!("set.block_quic", chk(s.block_quic)),
+        t!("set.tun_stack", s.tun_stack.as_str()),
+        t!("set.tun_strict", chk(s.tun_strict_route)),
+        t!("set.tun_mtu", s.tun_mtu),
+        t!("set.dns_remote", s.dns_remote),
+        t!("set.dns_direct", s.dns_direct),
+        t!("set.fakeip", chk(s.fake_ip)),
+        t!("set.ipv6", chk(s.ipv6)),
+        t!("set.lang", s.language.native_name()),
+        t!("set.wizard").to_string(),
+        t!("set.reset", app.engine.paths().root.display()),
     ];
 
     let visible_h = area.height.saturating_sub(2) as usize;
@@ -696,7 +878,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         .take(visible_h.max(1))
         .map(|(i, text)| {
             let prefix = if i == app.settings_cursor { " ▸ " } else { "   " };
-            row_item(i == app.settings_cursor, format!("{prefix}{text}"), i == 13)
+            row_item(i == app.settings_cursor, format!("{prefix}{text}"), i == 14)
         })
         .collect();
 
@@ -731,7 +913,7 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
                 LogLevel::Error => Color::Red,
                 LogLevel::Warn => Color::Yellow,
                 LogLevel::Info => Color::White,
-                LogLevel::Debug | LogLevel::Trace => Color::DarkGray,
+                LogLevel::Debug | LogLevel::Trace => LABEL_FG,
             };
             let selected = !app.log_follow && i == cursor;
             if selected {
@@ -763,34 +945,21 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = match app.screen {
-        Screen::Main => t!("hint.main"),
-        Screen::Nodes => t!("hint.nodes"),
-        Screen::Subs => t!("hint.subs"),
-        Screen::Rules => t!("hint.rules"),
-        Screen::Logs => t!("hint.logs"),
-        _ => t!("hint.list"),
-    };
-    let mut lines = Vec::new();
+fn draw_footer(frame: &mut Frame, app: &App, hint_lines: Vec<Line<'static>>, area: Rect) {
+    let mut lines = Vec::with_capacity(hint_lines.len() + 1);
     if let Some(toast) = &app.toast {
         let col = match toast.kind {
             NoticeKind::Success => Color::Green,
             NoticeKind::Warning => Color::Yellow,
             NoticeKind::Error => Color::Red,
-            NoticeKind::Info => Color::Cyan,
+            NoticeKind::Info => Color::LightCyan,
         };
         lines.push(Line::from(Span::styled(
             format!(" ✦ {}", toast.text),
             Style::default().fg(col).add_modifier(Modifier::BOLD),
         )));
-    } else {
-        lines.push(Line::from(""));
     }
-    lines.push(Line::from(Span::styled(
-        format!(" {hint}"),
-        Style::default().fg(Color::DarkGray),
-    )));
+    lines.extend(hint_lines);
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -813,7 +982,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal) {
             frame.render_widget(
                 Paragraph::new(prompt.as_str())
                     .wrap(Wrap { trim: true })
-                    .style(Style::default().fg(Color::Gray)),
+                    .style(Style::default().fg(Color::Indexed(252))),
                 chunks[0],
             );
             frame.render_widget(
@@ -827,7 +996,7 @@ fn draw_modal(frame: &mut Frame, modal: &Modal) {
             draw_password_modal(frame, password, error.as_deref());
         }
         Modal::Confirm { title, prompt, .. } => {
-            let area = centered_rect(60, 7, frame.area());
+            let area = centered_rect(62, 7, frame.area());
             frame.render_widget(Clear, area);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -839,10 +1008,13 @@ fn draw_modal(frame: &mut Frame, modal: &Modal) {
                 Line::from(""),
                 Line::from(Span::styled(format!("  {prompt}"), Style::default().fg(Color::White))),
                 Line::from(""),
-                Line::from(Span::styled(
-                    "  [Enter / Y] Confirm     [Esc / N] Cancel",
-                    Style::default().fg(Color::Yellow),
-                )),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("[Enter / Y]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::styled(" Confirm     ", Style::default().fg(Color::White)),
+                    Span::styled("[Esc / N]", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(" Cancel", Style::default().fg(Color::White)),
+                ]),
             ];
             frame.render_widget(Paragraph::new(text).alignment(Alignment::Left), inner);
         }
@@ -902,5 +1074,23 @@ pub fn fmt_bytes(b: u64) -> String {
         format!("{:.1} KB", f / KB)
     } else {
         format!("{b} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_hint_wraps_without_truncating_last_item() {
+        let hint = "[1/2/3] 切换预设  [f] 切换兜底策略  [e] 编辑自定义规则  [n] 快加规则  [a] 导入规则集  [Space] 开关  [Esc] 返回";
+        let lines = styled_hint_lines(hint, 88);
+        assert!(lines.len() >= 2);
+        let joined: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(joined.contains("[Esc]"));
+        assert!(joined.contains("返回"));
     }
 }

@@ -81,12 +81,12 @@ const SERVER_DEVOPS_RULES: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiRulePreset {
-    /// Tailored for headless servers: Docker/OCI, GitHub, AI, HuggingFace, package managers & overseas sites via proxy; domestic & unmatched traffic direct.
+    /// Tailored for headless servers: Docker/OCI, GitHub, AI, HuggingFace, and package managers via proxy.
     ServerDevOps,
-    /// Desktop BoxPilot's Recommended Daily preset (`bypass_cn`, `block_ads`, overseas via proxy).
+    /// Recommended Daily preset (AI, YouTube, Google, Telegram, GitHub + ad blocking).
     Daily,
-    /// Minimal China bypass (`geosite-cn` / `geoip-cn` direct, everything else via proxy).
-    MinimalBypassCn,
+    /// Pure mode: no preset rule-sets loaded; relies solely on `CustomRule.list` and the chosen FallbackPolicy.
+    CustomOnly,
 }
 
 impl TuiRulePreset {
@@ -94,7 +94,7 @@ impl TuiRulePreset {
         match self {
             Self::ServerDevOps => "server",
             Self::Daily => "daily",
-            Self::MinimalBypassCn => "minimal",
+            Self::CustomOnly => "custom",
         }
     }
 
@@ -102,62 +102,127 @@ impl TuiRulePreset {
         match s.trim() {
             "server" => Some(Self::ServerDevOps),
             "daily" => Some(Self::Daily),
-            "minimal" => Some(Self::MinimalBypassCn),
+            "custom" | "minimal" => Some(Self::CustomOnly),
             _ => None,
         }
     }
 }
 
-pub fn active_preset(engine: &Engine) -> Option<TuiRulePreset> {
-    if let Ok(s) = std::fs::read_to_string(engine.paths().root.join(PRESET_MARKER))
-        && let Some(p) = TuiRulePreset::from_id(&s)
-    {
-        return Some(p);
+/// Unified bottom-layer fallback policy for traffic not matched by upper-layer preset/custom rules.
+/// Eliminates conflicts between `bypass_cn` and `final_direct` by combining them into one clear choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// Mainland China (`geosite-cn` & `geoip-cn`) goes direct; all other unmatched traffic goes via proxy.
+    BypassCn,
+    /// Strict whitelist: unmatched traffic goes direct (only explicitly matched upper-layer rules use proxy).
+    DirectOnly,
+    /// Global proxy fallback: all unmatched traffic goes via proxy (even domestic unless matched by custom rules).
+    ProxyAll,
+}
+
+impl FallbackPolicy {
+    pub fn from_settings(s: &boxpilot_core::model::Settings) -> Self {
+        if s.final_direct {
+            Self::DirectOnly
+        } else if s.bypass_cn {
+            Self::BypassCn
+        } else {
+            Self::ProxyAll
+        }
     }
-    match engine.active_rule_profile() {
-        Some(RuleProfile::Daily) => Some(TuiRulePreset::Daily),
-        Some(RuleProfile::MinimalBypassCn) => Some(TuiRulePreset::MinimalBypassCn),
-        _ => None,
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::BypassCn => Self::DirectOnly,
+            Self::DirectOnly => Self::ProxyAll,
+            Self::ProxyAll => Self::BypassCn,
+        }
     }
 }
 
-pub fn apply_tui_preset(engine: &Arc<Engine>, preset: TuiRulePreset) -> Result<()> {
+pub fn apply_fallback_policy(engine: &Arc<Engine>, policy: FallbackPolicy) {
+    engine.clone().update_settings(|s| match policy {
+        FallbackPolicy::BypassCn => {
+            s.bypass_cn = true;
+            s.final_direct = false;
+        }
+        FallbackPolicy::DirectOnly => {
+            s.bypass_cn = false;
+            s.final_direct = true;
+        }
+        FallbackPolicy::ProxyAll => {
+            s.bypass_cn = false;
+            s.final_direct = false;
+        }
+    });
+}
+
+pub fn active_preset(engine: &Engine) -> TuiRulePreset {
+    if let Ok(s) = std::fs::read_to_string(engine.paths().root.join(PRESET_MARKER))
+        && let Some(p) = TuiRulePreset::from_id(&s)
+    {
+        return p;
+    }
+    match engine.active_rule_profile() {
+        Some(RuleProfile::Daily) => TuiRulePreset::Daily,
+        Some(RuleProfile::MinimalBypassCn) => TuiRulePreset::CustomOnly,
+        _ => {
+            if engine.settings().custom_rules.contains(&format!("#!group {SERVER_GROUP_NAME}")) {
+                TuiRulePreset::ServerDevOps
+            } else {
+                TuiRulePreset::CustomOnly
+            }
+        }
+    }
+}
+
+/// Applies the upper-layer rule preset while preserving the user's chosen `FallbackPolicy`
+/// (unless `fallback_override` is explicitly provided, e.g. from the Setup Wizard).
+pub fn apply_tui_preset(
+    engine: &Arc<Engine>,
+    preset: TuiRulePreset,
+    fallback_override: Option<FallbackPolicy>,
+) -> Result<()> {
+    let saved_fallback = fallback_override.unwrap_or_else(|| FallbackPolicy::from_settings(&engine.settings()));
+    let existing = engine.rule_providers();
+    let preset_ids: Vec<String> = existing
+        .iter()
+        .filter(|p| p.preset.is_some())
+        .map(|p| p.id.clone())
+        .collect();
+    if !preset_ids.is_empty() {
+        engine.clone().remove_rule_providers(&preset_ids);
+    }
+
     match preset {
         TuiRulePreset::ServerDevOps => {
-            // Start from DirectFirst-like server safety (`bypass_cn = true`, `final_direct = true`)
-            // plus curated geosite rule-sets (GitHub, AI, Google, Telegram, Overseas) and
-            // explicit `#!group Server-DevOps` rules so Docker/OCI pulls work even before
-            // remote geosite `.srs` files finish downloading.
-            let existing = engine.rule_providers();
-            let preset_ids: Vec<String> = existing
-                .iter()
-                .filter(|p| p.preset.is_some())
-                .map(|p| p.id.clone())
-                .collect();
-            if !preset_ids.is_empty() {
-                engine.clone().remove_rule_providers(&preset_ids);
-            }
-            for svc in ["github", "ai", "google", "telegram", "overseas"] {
+            for svc in ["github", "ai", "google", "telegram"] {
                 let _ = engine.clone().add_service_preset(svc);
             }
             let current_text = engine.settings().custom_rules;
             let updated_text = upsert_server_devops_section(&current_text);
             engine.clone().set_custom_rules(updated_text)?;
             engine.clone().update_settings(|s| {
-                s.bypass_cn = true;
                 s.block_ads = false;
-                s.final_direct = true;
             });
         }
         TuiRulePreset::Daily => {
             strip_server_devops_section(engine)?;
-            engine.clone().apply_rule_profile(RuleProfile::Daily);
+            for svc in ["ai", "youtube", "google", "telegram", "github"] {
+                let _ = engine.clone().add_service_preset(svc);
+            }
+            engine.clone().update_settings(|s| {
+                s.block_ads = true;
+            });
         }
-        TuiRulePreset::MinimalBypassCn => {
+        TuiRulePreset::CustomOnly => {
             strip_server_devops_section(engine)?;
-            engine.clone().apply_rule_profile(RuleProfile::MinimalBypassCn);
+            engine.clone().update_settings(|s| {
+                s.block_ads = false;
+            });
         }
     }
+    apply_fallback_policy(engine, saved_fallback);
     let _ = std::fs::write(engine.paths().root.join(PRESET_MARKER), preset.id());
     Ok(())
 }

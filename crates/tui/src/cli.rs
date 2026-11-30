@@ -63,7 +63,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs> {
             }
             "--skip-wizard" => skip_wizard = true,
             "--smoke-test" => action = CommandAction::SmokeTest,
-            "wizard" | "init" => action = CommandAction::Wizard,
+            "wizard" | "--wizard" | "init" | "--init" => action = CommandAction::Wizard,
             "start" | "on" => action = CommandAction::Start,
             "stop" | "off" => action = CommandAction::Stop,
             "restart" | "reload" => action = CommandAction::Restart,
@@ -108,9 +108,10 @@ pub fn print_help() {
            update                   Update all enabled subscriptions and rule-sets (ideal for cron)\n  \
            env [--unset]            Print shell export/unset lines: eval \"$(boxpilot-tui env)\"\n  \
            reset [--all]            Stop sing-box and wipe all configuration files (--all also removes core)\n  \
-           wizard                   Re-run the interactive first-run setup wizard\n\n\
+           init / wizard            Reset configuration and force-open the interactive setup wizard\n\n\
          OPTIONS:\n  \
            -d, --data-dir <PATH>    Use a custom configuration/data directory\n  \
+               --init, --wizard     Reset configuration and force-open the setup wizard\n  \
                --reset [--all]      Alias for the `reset` command\n  \
                --skip-wizard        Open main console directly without first-run wizard\n  \
            -h, --help               Print help\n  \
@@ -121,6 +122,39 @@ pub fn print_help() {
 
 /// Auto-links a system-installed `sing-box` into `settings.core_path` if no downloaded
 /// core sits in `<data_dir>/core/sing-box` yet.
+/// Stops background `sing-box`, removes shell/Docker/autostart hooks, and wipes all
+/// configuration files in `paths` (keeping downloaded `core/sing-box` unless `purge_core` is true).
+pub fn wipe_configuration(paths: &boxpilot_core::store::Paths, purge_core: bool) {
+    stop_detached(paths);
+    let _ = set_shell_proxy_enabled(paths, 7890, boxpilot_core::model::DEFAULT_BYPASS, false);
+    if matches!(docker_proxy_state(), DockerProxyState::Enabled(_)) {
+        let _ = set_docker_proxy(false, 7890, boxpilot_core::model::DEFAULT_BYPASS, None);
+    }
+    if is_boot_service_enabled() {
+        let _ = set_boot_service(false, paths, None);
+    }
+    clear_initialized(paths);
+    for file in [
+        paths.settings_file(),
+        paths.root.join("settings.broken.json"),
+        paths.custom_rules_file(),
+        paths.custom_rule_groups_file(),
+        paths.subs_file(),
+        paths.rules_file(),
+        paths.root.join("proxy.sh"),
+        paths.root.join("shell_proxy.enabled"),
+        paths.root.join("active_preset.txt"),
+    ] {
+        let _ = std::fs::remove_file(file);
+    }
+    for dir in [&paths.subs_dir, &paths.run_dir, &paths.root.join("geoip")] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if purge_core || !paths.default_core_path().is_file() {
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+}
+
 pub fn ensure_system_core_fallback(engine: &Arc<Engine>) {
     if !engine.core_installed()
         && let Some(sys_bin) = find_system_singbox(&engine.paths().default_core_path())
@@ -200,7 +234,20 @@ pub async fn run_cli_command(engine: &Arc<Engine>, action: CommandAction) -> Res
                 if s.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
                 s.mixed_port
             );
-            println!("TUN Mode:     {}", if s.tun_enabled { "enabled" } else { "disabled" });
+            println!(
+                "Transparent:  {}",
+                if s.tun_enabled {
+                    "TUN enabled".to_string()
+                } else if s.tproxy_enabled {
+                    format!(
+                        "Linux TProxy (port {}, rules: {})",
+                        s.tproxy_port,
+                        if crate::tproxy::is_tproxy_active() { "active" } else { "inactive" }
+                    )
+                } else {
+                    "off (ports / shell env only)".into()
+                }
+            );
             println!(
                 "Shell Proxy:  {}",
                 if is_shell_proxy_enabled(engine.paths()) { "auto-injected" } else { "off" }
@@ -313,5 +360,8 @@ mod tests {
 
         let e = parse_args(["bp", "reset", "--all"].map(String::from)).unwrap();
         assert_eq!(e.action, CommandAction::Reset { purge_core: true });
+
+        let f = parse_args(["bp", "--init"].map(String::from)).unwrap();
+        assert_eq!(f.action, CommandAction::Wizard);
     }
 }

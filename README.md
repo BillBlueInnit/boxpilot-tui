@@ -26,7 +26,8 @@ No external `install.sh` script is required — `boxpilot-tui` ships as a **sing
    - Selecting your language (**English**, **简体中文**, **繁體中文**, **Русский**)
    - Optionally installing `boxpilot-tui` into `/usr/local/bin` (or `~/.local/bin`) with the short **`bp`** alias
    - Detecting a pre-installed `sing-box` or downloading the latest official release (with optional GitHub mirror prefix)
-   - Picking a routing preset (default: **Server & DevOps**), proxy intake (smart shell `http_proxy`, Docker daemon proxy, or global TUN), and boot autostart (`systemd` / `OpenRC` / BSD `rc.d`)
+   - Picking an upper-layer routing preset (**Server & DevOps**, **Daily**, or **Pure / Custom Only**) paired with a unified **Fallback Policy** (default: **Bypass Mainland China**)
+   - Choosing your transparent proxy mode (defaults to **Linux `TProxy`** on Linux — SSH-safe via `ct direction reply` + cloud-metadata bypass, or **`TUN`**, or **Ports + Smart Shell/Docker env**) and boot autostart (`systemd` / `OpenRC` / BSD `rc.d`)
    - Importing your first subscription URL or share link
 
 From then on, type `bp` (or `boxpilot-tui`) anywhere to open the console. See [docs/usage.md](docs/usage.md) for the full guide.

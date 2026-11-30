@@ -165,10 +165,30 @@ pub fn spawn_detached(paths: &Paths, core: &Path, config: &str) -> Result<()> {
     let child = cmd.spawn().with_context(|| format!("spawn {}", core.display()))?;
     let pid = child.id();
     let _ = std::fs::write(DetachedCoreHost::pid_file(paths), format!("{pid}\n"));
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(config)
+        && let Some(tproxy_in) = parsed["inbounds"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|i| i["type"] == "tproxy"))
+    {
+        let port = tproxy_in["listen_port"].as_u64().unwrap_or(7893) as u16;
+        let ipv6 = parsed["dns"]["strategy"].as_str() != Some("ipv4_only");
+        std::thread::sleep(Duration::from_millis(120));
+        if !is_singbox_pid_alive(pid) {
+            let _ = std::fs::remove_file(DetachedCoreHost::pid_file(paths));
+            bail!("sing-box exited immediately on startup (check [9] Logs for details)");
+        }
+        if let Err(e) = crate::tproxy::apply_tproxy_rules(port, ipv6, None) {
+            stop_detached(paths);
+            return Err(e.context("apply Linux TProxy firewall rules"));
+        }
+    }
+
     Ok(())
 }
 
 pub fn stop_detached(paths: &Paths) {
+    crate::tproxy::cleanup_tproxy_quiet();
     let pid_file = DetachedCoreHost::pid_file(paths);
     let Some(pid) = running_pid(paths) else {
         let _ = std::fs::remove_file(&pid_file);

@@ -59,10 +59,11 @@ fn require_host_port(u: &UriParts) -> Result<(String, u16), String> {
 /// TLS settings from v2ray style query parameters.
 fn tls_from_query(u: &UriParts, default_enabled: bool) -> TlsOpts {
     let security = u.q("security").unwrap_or("").to_ascii_lowercase();
+    let has_reality = u.q_any(&["pbk", "publicKey"]).is_some();
     let enabled = match security.as_str() {
         "tls" | "reality" | "xtls" => true,
-        "none" => false,
-        _ => default_enabled,
+        "none" if !has_reality => false,
+        _ => default_enabled || has_reality,
     };
     TlsOpts {
         enabled,
@@ -543,6 +544,12 @@ mod tests {
         assert_eq!(n.outbound["tls"]["utls"]["fingerprint"], "chrome");
         assert_eq!(n.outbound["tls"]["server_name"], "www.apple.com");
         assert!(n.outbound.get("transport").is_none());
+
+        // Standard base64 `+`/`/`/`=` in `pbk` must NOT turn `+` into space and must normalize to RawURL base64,
+        // and non-PQ fingerprints (`firefox`, `random`) coerce to `chrome` for REALITY.
+        let jms = parse_uri("vless://uuid@c62s2.portablesubmarines.com:17395?encryption=none&security=reality&sni=www.yahoo.com&fp=firefox&pbk=Abc+Def/Ghi=&sid=01ab&flow=xtls-rprx-vision&type=tcp#JMS-1405634@c62s2.portablesubmarines.com:17395").unwrap();
+        assert_eq!(jms.outbound["tls"]["reality"]["public_key"], "Abc-Def_Ghi");
+        assert_eq!(jms.outbound["tls"]["utls"]["fingerprint"], "chrome");
     }
 
     #[test]

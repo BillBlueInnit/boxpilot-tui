@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use boxpilot_core::clash_api::Traffic;
 use boxpilot_core::model::{
-    AutoStrategy, Language, LOCAL_NODES_ID, ProxyMode, Subscription, TunStack, UpdateMode,
+    AutoStrategy, LOCAL_NODES_ID, Language, ProxyMode, Subscription, TunStack, UpdateMode,
 };
 use boxpilot_core::process::{LogLevel, parse_log_line};
 use boxpilot_core::rules::{RuleFormat, RuleProvider};
@@ -33,15 +33,16 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::clipboard::copy_to_clipboard;
 use crate::host::{running_pid, stop_detached, tail_persistent_logs};
 use crate::i18n::{format_msg, set_language};
-use crate::paths::{clear_initialized, find_system_singbox, is_initialized};
+use crate::paths::{clear_initialized, find_system_singbox};
 use crate::self_update::{TuiRelease, check_latest, download_and_install, is_newer};
 use crate::server::{
-    DockerProxyState, InstallTarget, TuiRulePreset, active_preset, apply_tui_preset,
-    detect_init_system, docker_proxy_state, env_export_snippet, install_self_binary,
-    is_boot_service_enabled, is_shell_proxy_enabled, set_boot_service, set_docker_proxy,
-    set_shell_proxy_enabled, write_proxy_script,
+    DockerProxyState, FallbackPolicy, InstallTarget, TuiRulePreset, active_preset,
+    apply_fallback_policy, apply_tui_preset, detect_init_system, docker_proxy_state,
+    env_export_snippet, install_self_binary, is_boot_service_enabled, is_shell_proxy_enabled,
+    set_boot_service, set_docker_proxy, set_shell_proxy_enabled, write_proxy_script,
 };
 use crate::t;
+use crate::tproxy::{TransparentMode, cleanup_tproxy_quiet, is_tproxy_supported, prepare_tproxy_privileges};
 
 pub type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -74,6 +75,7 @@ pub enum InputKind {
     GithubMirror,
     CustomCorePath,
     MixedPort,
+    TproxyPort,
     ClashApiPort,
     TunMtu,
     RemoteDns,
@@ -82,7 +84,8 @@ pub enum InputKind {
 
 #[derive(Debug, Clone)]
 pub enum SudoAction {
-    GrantTun,
+    GrantTun { start_after: bool },
+    PrepareTproxy { start_after: bool },
     ToggleDockerProxy(bool),
     ToggleBootService(bool),
     InstallUsrLocalBin,
@@ -230,8 +233,6 @@ impl App {
         if !live.is_empty() {
             return live;
         }
-        // Offline preview from stored subscriptions when core is stopped so users can
-        // still inspect imported nodes and copy share links.
         let mut members = Vec::new();
         for sub in self.engine.subscriptions().into_iter().filter(|s| s.enabled) {
             for node in self.engine.nodes(&sub.id) {
@@ -341,10 +342,10 @@ impl App {
             }
             Screen::Subs => step(&mut self.sub_cursor, self.engine.subscriptions().len()),
             Screen::LocalNodes => step(&mut self.local_cursor, self.engine.nodes(LOCAL_NODES_ID).len()),
-            Screen::Rules => step(&mut self.rules_cursor, 8 + self.engine.rule_providers().len()),
-            Screen::Intake => step(&mut self.intake_cursor, 6),
-            Screen::CoreService => step(&mut self.core_cursor, 8),
-            Screen::Settings => step(&mut self.settings_cursor, 14),
+            Screen::Rules => step(&mut self.rules_cursor, 9 + self.engine.rule_providers().len()),
+            Screen::Intake => step(&mut self.intake_cursor, 8),
+            Screen::CoreService => step(&mut self.core_cursor, 9),
+            Screen::Settings => step(&mut self.settings_cursor, 15),
             Screen::Logs => {
                 self.log_follow = false;
                 let total = self.merged_logs().len();
@@ -428,29 +429,46 @@ impl App {
         if self.engine.status().is_running() || running_pid(self.engine.paths()).is_some() {
             self.engine.clone().stop();
             stop_detached(self.engine.paths());
-            self.notify(NoticeKind::Info, "Proxy service stopped.");
+            self.notify(NoticeKind::Info, t!("status.stopped"));
         } else {
             if !self.engine.core_installed() {
                 if let Some(sys_bin) = find_system_singbox(&self.engine.paths().default_core_path()) {
                     let p = sys_bin.to_string_lossy().into_owned();
                     self.engine.clone().update_settings(|s| s.core_path = p);
                 } else {
-                    self.notify(NoticeKind::Warning, "sing-box core is not installed — open [7] Core to download.");
+                    self.notify(NoticeKind::Warning, t!("hdr.core_missing"));
                     self.screen = Screen::CoreService;
                     return;
                 }
             }
             if self.engine.total_nodes() == 0 {
-                self.notify(NoticeKind::Warning, "No proxy nodes configured — open [4] Subscriptions to add one.");
+                self.notify(NoticeKind::Warning, t!("nodes.empty"));
                 self.screen = Screen::Subs;
                 return;
             }
-            if self.engine.settings().tun_enabled && !self.engine.tun_permitted() {
-                self.request_tun_grant();
+            let s = self.engine.settings();
+            if s.tun_enabled && !self.engine.tun_permitted() {
+                self.request_tun_grant(true);
                 return;
             }
+            if s.tproxy_enabled && is_tproxy_supported() && !boxpilot_core::sys::is_elevated() {
+                match prepare_tproxy_privileges(&self.engine.core_path(), None) {
+                    Ok(()) => {}
+                    Err(e) if e.to_string() == NEEDS_PASSWORD => {
+                        self.modal = Some(Modal::Sudo {
+                            action: SudoAction::PrepareTproxy { start_after: true },
+                            password: String::new(),
+                            error: None,
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        self.notify(NoticeKind::Error, format!("{e:#}"));
+                        return;
+                    }
+                }
+            }
             self.engine.clone().start();
-            let s = self.engine.settings();
             let _ = write_proxy_script(self.engine.paths(), s.mixed_port, &s.sysproxy_bypass);
         }
     }
@@ -463,7 +481,7 @@ impl App {
         self.engine.clone().restart();
         let s = self.engine.settings();
         let _ = write_proxy_script(self.engine.paths(), s.mixed_port, &s.sysproxy_bypass);
-        self.notify(NoticeKind::Info, "Reloading sing-box…");
+        self.notify(NoticeKind::Info, t!("status.starting"));
     }
 
     fn cycle_mode(&mut self) {
@@ -520,7 +538,6 @@ impl App {
                         if g.selectable() {
                             self.engine.clone().select_proxy(&g.name, &m.name);
                         } else {
-                            // Selecting inside Auto switches Proxy -> that explicit node
                             self.engine
                                 .clone()
                                 .select_proxy(boxpilot_core::config::TAG_PROXY, &m.name);
@@ -551,7 +568,6 @@ impl App {
                 }
             }
             KeyCode::Char('s') => {
-                // Single-node on-demand download speed test (avoids burning server bandwidth!)
                 if self.engine.any_speed_testing() {
                     self.engine.cancel_speed_test();
                     self.notify(NoticeKind::Info, "Speed test cancelled.");
@@ -741,7 +757,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ [5] Rules
+    // ------------------------------------------------------------ [5] Rules & Unified Fallback
 
     fn handle_rules_key(&mut self, key: KeyEvent) {
         let providers = self.engine.rule_providers();
@@ -751,7 +767,11 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::Char('1') => self.apply_preset(TuiRulePreset::ServerDevOps),
             KeyCode::Char('2') => self.apply_preset(TuiRulePreset::Daily),
-            KeyCode::Char('3') => self.apply_preset(TuiRulePreset::MinimalBypassCn),
+            KeyCode::Char('3') => self.apply_preset(TuiRulePreset::CustomOnly),
+            KeyCode::Char('f') => {
+                let next = FallbackPolicy::from_settings(&self.engine.settings()).next();
+                apply_fallback_policy(&self.engine, next);
+            }
             KeyCode::Char('e') => {
                 if let Ok(path) = self.engine.custom_rules_file() {
                     self.pending_editor = Some(path);
@@ -777,8 +797,8 @@ impl App {
                 self.engine.clone().update_all_rule_providers();
                 self.notify(NoticeKind::Info, "Updating rule-sets…");
             }
-            KeyCode::Char('t') if self.rules_cursor >= 8 => {
-                let idx = self.rules_cursor - 8;
+            KeyCode::Char('t') if self.rules_cursor >= 9 => {
+                let idx = self.rules_cursor - 9;
                 if let Some(p) = providers.get(idx) {
                     let next = match p.target.as_str() {
                         "proxy" => "direct",
@@ -788,8 +808,8 @@ impl App {
                     self.engine.clone().set_rule_provider_target(&p.id, next.into(), false);
                 }
             }
-            KeyCode::Char('d') if self.rules_cursor >= 8 => {
-                let idx = self.rules_cursor - 8;
+            KeyCode::Char('d') if self.rules_cursor >= 9 => {
+                let idx = self.rules_cursor - 9;
                 if let Some(p) = providers.get(idx) {
                     self.modal = Some(Modal::Confirm {
                         title: "Remove Rule-Set".into(),
@@ -801,16 +821,17 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => match self.rules_cursor {
                 0 => self.apply_preset(TuiRulePreset::ServerDevOps),
                 1 => self.apply_preset(TuiRulePreset::Daily),
-                2 => self.apply_preset(TuiRulePreset::MinimalBypassCn),
-                3 => self.engine.clone().update_settings(|s| s.bypass_cn = !s.bypass_cn),
-                4 => self.engine.clone().update_settings(|s| s.block_ads = !s.block_ads),
-                5 => self.engine.clone().update_settings(|s| s.final_direct = !s.final_direct),
-                6 => {
+                2 => self.apply_preset(TuiRulePreset::CustomOnly),
+                3 => apply_fallback_policy(&self.engine, FallbackPolicy::BypassCn),
+                4 => apply_fallback_policy(&self.engine, FallbackPolicy::DirectOnly),
+                5 => apply_fallback_policy(&self.engine, FallbackPolicy::ProxyAll),
+                6 => self.engine.clone().update_settings(|s| s.block_ads = !s.block_ads),
+                7 => {
                     if let Ok(path) = self.engine.custom_rules_file() {
                         self.pending_editor = Some(path);
                     }
                 }
-                7 => {
+                8 => {
                     self.modal = Some(Modal::Input {
                         title: "Import Rule-Set".into(),
                         prompt: "Enter HTTP(S) URL or local file path:".into(),
@@ -819,7 +840,7 @@ impl App {
                     });
                 }
                 row => {
-                    if let Some(p) = providers.get(row - 8) {
+                    if let Some(p) = providers.get(row - 9) {
                         self.engine.clone().set_rule_provider_enabled(&p.id, !p.enabled);
                     }
                 }
@@ -829,13 +850,13 @@ impl App {
     }
 
     fn apply_preset(&mut self, preset: TuiRulePreset) {
-        match apply_tui_preset(&self.engine, preset) {
-            Ok(()) => self.notify(NoticeKind::Success, format!("Applied preset: {}", preset.id())),
+        match apply_tui_preset(&self.engine, preset, None) {
+            Ok(()) => self.notify(NoticeKind::Success, active_preset_label(&self.engine)),
             Err(e) => self.notify(NoticeKind::Error, format!("{e:#}")),
         }
     }
 
-    // ------------------------------------------------------------ [6] Shell / Docker / TUN Intake
+    // ------------------------------------------------------------ [6] Transparent Proxy (TProxy/TUN), Shell & Docker
 
     fn handle_intake_key(&mut self, key: KeyEvent) {
         match key.code {
@@ -849,7 +870,10 @@ impl App {
                 self.notify(NoticeKind::Success, t!("msg.copied_env"));
             }
             KeyCode::Enter | KeyCode::Char(' ') => match self.intake_cursor {
-                0 => {
+                0 => self.select_transparent_mode(TransparentMode::Tproxy),
+                1 => self.select_transparent_mode(TransparentMode::Tun),
+                2 => self.select_transparent_mode(TransparentMode::Off),
+                3 => {
                     let s = self.engine.settings();
                     let next = !is_shell_proxy_enabled(self.engine.paths());
                     match set_shell_proxy_enabled(self.engine.paths(), s.mixed_port, &s.sysproxy_bypass, next) {
@@ -864,16 +888,16 @@ impl App {
                         Err(e) => self.notify(NoticeKind::Error, format!("{e:#}")),
                     }
                 }
-                1 => {
+                4 => {
                     let s = self.engine.settings();
                     let snippet = env_export_snippet(s.mixed_port, &s.sysproxy_bypass, false);
                     copy_to_clipboard(snippet.trim());
                     self.notify(NoticeKind::Success, t!("msg.copied_env"));
                 }
-                2 => {
+                5 => {
                     let state = docker_proxy_state();
                     if state == DockerProxyState::Unavailable {
-                        self.notify(NoticeKind::Warning, "systemd docker.service not detected on this host.");
+                        self.notify(NoticeKind::Warning, t!("intake.docker.na"));
                         return;
                     }
                     let want = matches!(state, DockerProxyState::Disabled);
@@ -881,7 +905,7 @@ impl App {
                     match set_docker_proxy(want, s.mixed_port, &s.sysproxy_bypass, None) {
                         Ok(()) => self.notify(
                             NoticeKind::Success,
-                            format!("Docker daemon proxy {}.", if want { "enabled" } else { "removed" }),
+                            format!("Docker proxy {}.", if want { "enabled" } else { "removed" }),
                         ),
                         Err(e) if e.to_string() == NEEDS_PASSWORD => {
                             self.modal = Some(Modal::Sudo {
@@ -893,17 +917,8 @@ impl App {
                         Err(e) => self.notify(NoticeKind::Error, format!("{e:#}")),
                     }
                 }
-                3 => {
-                    let next = !self.engine.settings().tun_enabled;
-                    if next && self.engine.core_installed() && !self.engine.tun_permitted() {
-                        self.engine.clone().update_settings(|s| s.tun_enabled = true);
-                        self.request_tun_grant();
-                    } else {
-                        self.engine.clone().update_settings(|s| s.tun_enabled = next);
-                    }
-                }
-                4 => self.request_tun_grant(),
-                5 => {
+                6 => self.request_tun_grant(false),
+                7 => {
                     self.engine.clone().update_settings(|s| s.allow_lan = !s.allow_lan);
                 }
                 _ => {}
@@ -912,14 +927,72 @@ impl App {
         }
     }
 
-    fn request_tun_grant(&mut self) {
+    fn select_transparent_mode(&mut self, mode: TransparentMode) {
+        match mode {
+            TransparentMode::Tproxy => {
+                if !is_tproxy_supported() {
+                    self.notify(NoticeKind::Warning, "Linux TProxy is only available on Linux kernels.");
+                    return;
+                }
+                if !boxpilot_core::sys::is_elevated() {
+                    match prepare_tproxy_privileges(&self.engine.core_path(), None) {
+                        Ok(()) => {}
+                        Err(e) if e.to_string() == NEEDS_PASSWORD => {
+                            self.engine.clone().update_settings(|s| {
+                                s.tproxy_enabled = true;
+                                s.tun_enabled = false;
+                            });
+                            self.modal = Some(Modal::Sudo {
+                                action: SudoAction::PrepareTproxy { start_after: false },
+                                password: String::new(),
+                                error: None,
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            self.notify(NoticeKind::Error, format!("{e:#}"));
+                            return;
+                        }
+                    }
+                }
+                self.engine.clone().update_settings(|s| {
+                    s.tproxy_enabled = true;
+                    s.tun_enabled = false;
+                });
+            }
+            TransparentMode::Tun => {
+                cleanup_tproxy_quiet();
+                self.engine.clone().update_settings(|s| {
+                    s.tun_enabled = true;
+                    s.tproxy_enabled = false;
+                });
+                if self.engine.core_installed() && !self.engine.tun_permitted() {
+                    self.request_tun_grant(false);
+                }
+            }
+            TransparentMode::Off => {
+                cleanup_tproxy_quiet();
+                self.engine.clone().update_settings(|s| {
+                    s.tun_enabled = false;
+                    s.tproxy_enabled = false;
+                });
+            }
+        }
+    }
+
+    fn request_tun_grant(&mut self, start_after: bool) {
         let eng = self.engine.clone();
         let res = tokio::task::block_in_place(|| eng.runtime().block_on(eng.grant_tun_privilege()));
         match res {
-            Ok(()) => self.notify(NoticeKind::Success, "Granted TUN privilege to sing-box."),
+            Ok(()) => {
+                self.notify(NoticeKind::Success, "Granted CAP_NET_ADMIN privilege to sing-box.");
+                if start_after {
+                    self.engine.clone().start();
+                }
+            }
             Err(e) if e.to_string() == NEEDS_PASSWORD => {
                 self.modal = Some(Modal::Sudo {
-                    action: SudoAction::GrantTun,
+                    action: SudoAction::GrantTun { start_after },
                     password: String::new(),
                     error: None,
                 });
@@ -937,8 +1010,13 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::Enter | KeyCode::Char(' ') => match self.core_cursor {
                 0 => self.engine.clone().install_core(),
-                1 => self.engine.clone().check_core_update(),
-                2 => {
+                1 => {
+                    self.engine
+                        .clone()
+                        .update_settings(|s| s.core_prerelease = !s.core_prerelease);
+                }
+                2 => self.engine.clone().check_core_update(),
+                3 => {
                     if let Some(bin) = find_system_singbox(&self.engine.paths().default_core_path()) {
                         let p = bin.to_string_lossy().into_owned();
                         self.engine.clone().update_settings(|s| s.core_path = p.clone());
@@ -947,7 +1025,7 @@ impl App {
                         self.notify(NoticeKind::Warning, "No system sing-box found in PATH.");
                     }
                 }
-                3 => {
+                4 => {
                     self.modal = Some(Modal::Input {
                         title: "Custom sing-box Path".into(),
                         prompt: "Path to sing-box binary (leave empty to use managed core):".into(),
@@ -955,7 +1033,7 @@ impl App {
                         kind: InputKind::CustomCorePath,
                     });
                 }
-                4 => {
+                5 => {
                     self.modal = Some(Modal::Input {
                         title: "GitHub Mirror Prefix".into(),
                         prompt: "Mirror URL prefix (e.g. https://ghfast.top/ — empty for direct):".into(),
@@ -963,7 +1041,7 @@ impl App {
                         kind: InputKind::GithubMirror,
                     });
                 }
-                5 => {
+                6 => {
                     if detect_init_system().is_none() {
                         self.notify(NoticeKind::Warning, "No supported init system detected.");
                         return;
@@ -984,7 +1062,7 @@ impl App {
                         Err(e) => self.notify(NoticeKind::Error, format!("{e:#}")),
                     }
                 }
-                6 => match install_self_binary(InstallTarget::UsrLocalBin, true, None) {
+                7 => match install_self_binary(InstallTarget::UsrLocalBin, true, None) {
                     Ok(p) => self.notify(NoticeKind::Success, format!("Installed to {} (+ `bp` alias).", p.display())),
                     Err(e) if e.to_string() == NEEDS_PASSWORD => {
                         self.modal = Some(Modal::Sudo {
@@ -998,7 +1076,7 @@ impl App {
                         Err(e) => self.notify(NoticeKind::Error, format!("{e:#}")),
                     },
                 },
-                7 => self.check_or_install_self_update(),
+                8 => self.check_or_install_self_update(),
                 _ => {}
             },
             _ => {}
@@ -1063,21 +1141,29 @@ impl App {
                     }
                     1 => {
                         self.modal = Some(Modal::Input {
+                            title: "Linux TProxy Port".into(),
+                            prompt: "Local TProxy inbound port (1024–65535):".into(),
+                            value: s.tproxy_port.to_string(),
+                            kind: InputKind::TproxyPort,
+                        });
+                    }
+                    2 => {
+                        self.modal = Some(Modal::Input {
                             title: "Clash Controller Port".into(),
                             prompt: "Local controller port (1024–65535):".into(),
                             value: s.clash_api_port.to_string(),
                             kind: InputKind::ClashApiPort,
                         });
                     }
-                    2 => self.engine.clone().update_settings(|x| x.proxy_udp = !x.proxy_udp),
-                    3 => self.engine.clone().update_settings(|x| x.block_quic = !x.block_quic),
-                    4 => {
+                    3 => self.engine.clone().update_settings(|x| x.proxy_udp = !x.proxy_udp),
+                    4 => self.engine.clone().update_settings(|x| x.block_quic = !x.block_quic),
+                    5 => {
                         let idx = TunStack::ALL.iter().position(|t| *t == s.tun_stack).unwrap_or(0);
                         let next = TunStack::ALL[(idx + 1) % TunStack::ALL.len()];
                         self.engine.clone().update_settings(|x| x.tun_stack = next);
                     }
-                    5 => self.engine.clone().update_settings(|x| x.tun_strict_route = !x.tun_strict_route),
-                    6 => {
+                    6 => self.engine.clone().update_settings(|x| x.tun_strict_route = !x.tun_strict_route),
+                    7 => {
                         self.modal = Some(Modal::Input {
                             title: "TUN MTU".into(),
                             prompt: "MTU bytes (e.g. 9000 or 1500):".into(),
@@ -1085,7 +1171,7 @@ impl App {
                             kind: InputKind::TunMtu,
                         });
                     }
-                    7 => {
+                    8 => {
                         self.modal = Some(Modal::Input {
                             title: "Remote DNS (via Proxy)".into(),
                             prompt: "DoH / DoT / DoQ / UDP server:".into(),
@@ -1093,7 +1179,7 @@ impl App {
                             kind: InputKind::RemoteDns,
                         });
                     }
-                    8 => {
+                    9 => {
                         self.modal = Some(Modal::Input {
                             title: "Direct DNS (Domestic)".into(),
                             prompt: "DoH / DoT / UDP server:".into(),
@@ -1101,9 +1187,9 @@ impl App {
                             kind: InputKind::DirectDns,
                         });
                     }
-                    9 => self.engine.clone().update_settings(|x| x.fake_ip = !x.fake_ip),
-                    10 => self.engine.clone().update_settings(|x| x.ipv6 = !x.ipv6),
-                    11 => {
+                    10 => self.engine.clone().update_settings(|x| x.fake_ip = !x.fake_ip),
+                    11 => self.engine.clone().update_settings(|x| x.ipv6 = !x.ipv6),
+                    12 => {
                         let idx = Language::ALL.iter().position(|l| *l == s.language).unwrap_or(0);
                         let next = Language::ALL[(idx + 1) % Language::ALL.len()];
                         set_language(next);
@@ -1112,10 +1198,10 @@ impl App {
                             x.update_mode = UpdateMode::Off;
                         });
                     }
-                    12 => {
+                    13 => {
                         self.run_wizard_next = true;
                     }
-                    13 => {
+                    14 => {
                         self.modal = Some(Modal::Confirm {
                             title: "Reset BoxPilot TUI".into(),
                             prompt: "Stop sing-box and clear all settings, subscriptions, and rule-sets?".into(),
@@ -1365,6 +1451,15 @@ impl App {
                     self.notify(NoticeKind::Warning, "Enter a valid port (1024–65535).");
                 }
             }
+            InputKind::TproxyPort => {
+                if let Ok(port) = val.parse::<u16>()
+                    && port >= 1024
+                {
+                    self.engine.clone().update_settings(|s| s.tproxy_port = port);
+                } else {
+                    self.notify(NoticeKind::Warning, "Enter a valid port (1024–65535).");
+                }
+            }
             InputKind::ClashApiPort => {
                 if let Ok(port) = val.parse::<u16>()
                     && port >= 1024
@@ -1395,15 +1490,22 @@ impl App {
     fn execute_sudo(&mut self, action: &SudoAction, password: &str) -> Result<()> {
         let s = self.engine.settings();
         match action {
-            SudoAction::GrantTun => {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    let eng = self.engine.clone();
-                    let pw = password.to_string();
-                    tokio::task::block_in_place(|| {
-                        eng.runtime().block_on(eng.grant_tun_privilege_with_password(pw))
-                    })?;
-                    self.notify(NoticeKind::Success, "Granted TUN privilege to sing-box.");
+            SudoAction::GrantTun { start_after } => {
+                let eng = self.engine.clone();
+                let pw = password.to_string();
+                tokio::task::block_in_place(|| {
+                    eng.runtime().block_on(eng.grant_tun_privilege_with_password(pw))
+                })?;
+                self.notify(NoticeKind::Success, "Granted CAP_NET_ADMIN privilege to sing-box.");
+                if *start_after {
+                    self.engine.clone().start();
+                }
+            }
+            SudoAction::PrepareTproxy { start_after } => {
+                prepare_tproxy_privileges(&self.engine.core_path(), Some(password))?;
+                self.notify(NoticeKind::Success, "Prepared Linux TProxy privileges.");
+                if *start_after || self.engine.status().is_running() {
+                    self.engine.clone().restart();
                 }
             }
             SudoAction::ToggleDockerProxy(want) => {
@@ -1514,13 +1616,12 @@ pub fn edit_file_in_editor(terminal: &mut AppTerminal, engine: &Arc<Engine>, pat
 pub fn run_interactive(
     engine: Arc<Engine>,
     events: UnboundedReceiver<EngineEvent>,
-    force_wizard: bool,
+    need_wizard: bool,
     skip_wizard: bool,
 ) -> Result<()> {
     let mut terminal = setup_terminal()?;
     let run_res = (|| -> Result<()> {
-        let first_run = !is_initialized(engine.paths());
-        if force_wizard || (first_run && !skip_wizard) {
+        if need_wizard && !skip_wizard {
             let mut wiz = wizard::Wizard::new(engine.clone());
             wiz.run(&mut terminal)?;
         }
@@ -1550,8 +1651,6 @@ pub fn run_interactive(
             engine.shutdown_blocking();
             stop_detached(engine.paths());
         }
-        // Note: on normal `q` / `0` exit, `sing-box` intentionally keeps running in its
-        // detached session (`setsid`) in the background.
         Ok(())
     })();
 
@@ -1566,32 +1665,46 @@ pub fn run_headless_smoke_test(
     events: UnboundedReceiver<EngineEvent>,
 ) -> Result<()> {
     use ratatui::backend::TestBackend;
-    let backend = TestBackend::new(108, 32);
-    let mut term = Terminal::new(backend)?;
-    let mut app = App::new(engine, events);
-    for screen in [
-        Screen::Main,
-        Screen::Nodes,
-        Screen::Subs,
-        Screen::LocalNodes,
-        Screen::Rules,
-        Screen::Intake,
-        Screen::CoreService,
-        Screen::Settings,
-        Screen::Logs,
-    ] {
-        app.screen = screen;
-        term.draw(|f| render::draw(f, &app))?;
+    for width in [80, 108, 140] {
+        let backend = TestBackend::new(width, 32);
+        let mut term = Terminal::new(backend)?;
+        let mut app = App::new(engine.clone(), events_dummy());
+        for screen in [
+            Screen::Main,
+            Screen::Nodes,
+            Screen::Subs,
+            Screen::LocalNodes,
+            Screen::Rules,
+            Screen::Intake,
+            Screen::CoreService,
+            Screen::Settings,
+            Screen::Logs,
+        ] {
+            app.screen = screen;
+            term.draw(|f| render::draw(f, &app))?;
+        }
     }
-    println!("tui smoke test: rendered all 9 screens cleanly");
+    drop(events);
+    println!("tui smoke test: rendered all 9 screens cleanly across 80/108/140 columns");
     Ok(())
+}
+
+fn events_dummy() -> UnboundedReceiver<EngineEvent> {
+    tokio::sync::mpsc::unbounded_channel().1
 }
 
 pub fn active_preset_label(engine: &Engine) -> &'static str {
     match active_preset(engine) {
-        Some(TuiRulePreset::ServerDevOps) => t!("preset.server"),
-        Some(TuiRulePreset::Daily) => t!("preset.daily"),
-        Some(TuiRulePreset::MinimalBypassCn) => t!("preset.minimal"),
-        None => "Custom",
+        TuiRulePreset::ServerDevOps => t!("preset.server"),
+        TuiRulePreset::Daily => t!("preset.daily"),
+        TuiRulePreset::CustomOnly => t!("preset.custom"),
+    }
+}
+
+pub fn active_fallback_short(engine: &Engine) -> &'static str {
+    match FallbackPolicy::from_settings(&engine.settings()) {
+        FallbackPolicy::BypassCn => t!("fallback.bypass_cn.short"),
+        FallbackPolicy::DirectOnly => t!("fallback.direct.short"),
+        FallbackPolicy::ProxyAll => t!("fallback.proxy.short"),
     }
 }

@@ -21,7 +21,7 @@ On first launch (when `~/.config/boxpilot-tui` is not yet initialized), the **Fi
 4. **Routing preset & proxy intake** — pick **Server & DevOps** (recommended for servers), toggle smart shell proxy injection, Docker daemon proxy, global TUN, and boot autostart (`systemd`, `OpenRC`, or BSD `rc.d`).
 5. **Import subscription / node** — paste a subscription URL or share link to fetch nodes and start `sing-box` immediately (or press `Enter` on an empty field to configure later).
 
-You can re-run the wizard anytime via `bp wizard` or **[8] Settings → Re-run First-Run Setup Wizard**.
+You can reset configuration and force-open the wizard anytime via `bp --init` (or `bp wizard`).
 
 ## 2. Background service lifecycle
 
