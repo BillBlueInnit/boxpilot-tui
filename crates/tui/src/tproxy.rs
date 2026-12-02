@@ -85,6 +85,7 @@ nft delete table inet boxpilot_tproxy 2>/dev/null || true
 for ipt in iptables ip6tables; do
     if command -v "$ipt" >/dev/null 2>&1; then
         while "$ipt" -t nat -D OUTPUT -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null; do :; done
+        while "$ipt" -t nat -D OUTPUT -m mark --mark 0x{fwmark:x} -j RETURN 2>/dev/null; do :; done
         "$ipt" -t mangle -D PREROUTING -j BOXPILOT_PRE 2>/dev/null || true
         "$ipt" -t mangle -D OUTPUT -j BOXPILOT_OUT 2>/dev/null || true
         "$ipt" -t mangle -F BOXPILOT_PRE 2>/dev/null || true
@@ -181,9 +182,11 @@ pub fn build_apply_script(port: u16, ipv6: bool) -> String {
 modprobe nft_tproxy 2>/dev/null || true
 modprobe xt_TPROXY 2>/dev/null || true
 
-# Exempt sing-box's own marked outbound sockets from any host `nat OUTPUT` port-443/80 DNAT rules.
+# Exempt sing-box's own marked outbound sockets (`0x1ed4`) AND TProxy-captured local sockets (`0x1ed5`)
+# from any host `nat OUTPUT` port-443/80 DNAT redirectors.
 for ipt in iptables ip6tables; do
     if command -v "$ipt" >/dev/null 2>&1; then
+        "$ipt" -t nat -I OUTPUT 1 -m mark --mark 0x{fwmark:x} -j RETURN 2>/dev/null || true
         "$ipt" -t nat -I OUTPUT 1 -m mark --mark 0x{bypass:x} -j RETURN 2>/dev/null || true
     fi
 done
@@ -228,6 +231,9 @@ table inet boxpilot_tproxy {{
         meta mark 0x{bypass:x} return
         ct direction reply return
         meta l4proto != {{ tcp, udp }} return
+        ip daddr 127.0.0.0/8 return
+        ip6 daddr ::1/128 return
+        meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 tproxy ip to 127.0.0.1:{port} meta mark set 0x{fwmark:x} accept
         fib daddr type {{ local, broadcast, anycast, multicast }} meta mark != 0x{fwmark:x} return
         ip daddr @bypass_v4 return
         ip6 daddr @bypass_v6 return
@@ -240,6 +246,9 @@ table inet boxpilot_tproxy {{
         meta mark 0x{bypass:x} return
         ct direction reply return
         meta l4proto != {{ tcp, udp }} return
+        ip daddr 127.0.0.0/8 return
+        ip6 daddr ::1/128 return
+        meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 meta mark set 0x{fwmark:x} accept
         fib daddr type {{ local, broadcast, anycast, multicast }} return
         ip daddr @bypass_v4 return
         ip6 daddr @bypass_v6 return
@@ -255,6 +264,9 @@ apply_iptables() {{
     iptables -t mangle -N BOXPILOT_PRE
     iptables -t mangle -A BOXPILOT_PRE -m mark --mark 0x{bypass:x} -j RETURN
     iptables -t mangle -A BOXPILOT_PRE -m conntrack --ctdir REPLY -j RETURN
+    iptables -t mangle -A BOXPILOT_PRE -d 127.0.0.0/8 -j RETURN
+    iptables -t mangle -A BOXPILOT_PRE -p udp --dport 53 -j TPROXY --on-ip 127.0.0.1 --on-port {port} --tproxy-mark 0x{fwmark:x}
+    iptables -t mangle -A BOXPILOT_PRE -p tcp --dport 53 -j TPROXY --on-ip 127.0.0.1 --on-port {port} --tproxy-mark 0x{fwmark:x}
     iptables -t mangle -A BOXPILOT_PRE -m mark ! --mark 0x{fwmark:x} -m addrtype --dst-type LOCAL,BROADCAST,ANYCAST,MULTICAST -j RETURN
     for cidr in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
         iptables -t mangle -A BOXPILOT_PRE -d "$cidr" -j RETURN
@@ -266,6 +278,11 @@ apply_iptables() {{
     iptables -t mangle -N BOXPILOT_OUT
     iptables -t mangle -A BOXPILOT_OUT -m mark --mark 0x{bypass:x} -j RETURN
     iptables -t mangle -A BOXPILOT_OUT -m conntrack --ctdir REPLY -j RETURN
+    iptables -t mangle -A BOXPILOT_OUT -d 127.0.0.0/8 -j RETURN
+    iptables -t mangle -A BOXPILOT_OUT -p udp --dport 53 -j MARK --set-mark 0x{fwmark:x}
+    iptables -t mangle -A BOXPILOT_OUT -p udp --dport 53 -j ACCEPT
+    iptables -t mangle -A BOXPILOT_OUT -p tcp --dport 53 -j MARK --set-mark 0x{fwmark:x}
+    iptables -t mangle -A BOXPILOT_OUT -p tcp --dport 53 -j ACCEPT
     iptables -t mangle -A BOXPILOT_OUT -m addrtype --dst-type LOCAL,BROADCAST,ANYCAST,MULTICAST -j RETURN
     for cidr in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
         iptables -t mangle -A BOXPILOT_OUT -d "$cidr" -j RETURN

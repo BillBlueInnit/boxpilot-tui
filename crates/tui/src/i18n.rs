@@ -162,8 +162,8 @@ static TABLE: &[(&str, [&str; 4])] = &[
     ("rules.provider_item", ["Rule-Set: {0} -> [{1}] ({2})", "规则集: {0} -> [{1}] ({2})", "規則集: {0} -> [{1}] ({2})", "Набор: {0} -> [{1}] ({2})"]),
 
     // [6] Transparent Proxy & Intake screen
-    ("tp.tproxy", ["Linux TProxy (Recommended: kernel transparent proxy for host & containers)", "Linux TProxy 透明代理（推荐：内核级转发，接管本机与容器流量）", "Linux TProxy 透明代理（推薦：核心級轉發，接管本機與容器流量）", "Linux TProxy (рекомендуется: прозрачный прокси ядра для хоста и контейнеров)"]),
-    ("tp.tun", ["TUN Virtual Interface (stack: {0}, privilege: {1})", "TUN 虚拟网卡透明代理（协议栈: {0}，权限: {1}）", "TUN 虛擬網卡透明代理（協定堆疊: {0}，權限: {1}）", "Виртуальный интерфейс TUN (стек: {0}, права: {1})"]),
+    ("tp.tproxy", ["Linux TProxy (Recommended: kernel TCP/UDP transparent proxy; ICMP ping is not proxied)", "Linux TProxy 透明代理（推荐：内核级接管 TCP/UDP 流量；ICMP ping 不走代理）", "Linux TProxy 透明代理（推薦：核心級接管 TCP/UDP 流量；ICMP ping 不走代理）", "Linux TProxy (рекомендуется: перехват TCP/UDP; ICMP ping идёт напрямую)"]),
+    ("tp.tun", ["TUN Virtual Interface (L3 virtual adapter for TCP/UDP & ICMP ping; stack: {0}, privilege: {1})", "TUN 虚拟网卡透明代理（三层虚拟网卡，接管 TCP/UDP 与 ICMP ping；协议栈: {0}，权限: {1}）", "TUN 虛擬網卡透明代理（三層虛擬網卡，接管 TCP/UDP 與 ICMP ping；協定堆疊: {0}，權限: {1}）", "Виртуальный интерфейс TUN (TCP/UDP и ICMP ping; стек: {0}, права: {1})"]),
     ("tp.off", ["Off (Listen on local HTTP/SOCKS5 port only)", "关闭透明代理（仅监听本地 HTTP/SOCKS5 端口，配合环境变量使用）", "關閉透明代理（僅監聽本地 HTTP/SOCKS5 連接埠，配合環境變數使用）", "Выкл (только локальный порт HTTP/SOCKS5)"]),
     ("tp.priv.ok", ["ready", "已就绪", "已就緒", "готово"]),
     ("tp.priv.need", ["needs grant", "待授权", "待授權", "нужны права"]),
@@ -238,8 +238,8 @@ static TABLE: &[(&str, [&str; 4])] = &[
     ("wiz.step4", ["Step 4/6 · Routing Preset & Fallback Policy", "第 4/6 步 · 选择分流预设与兜底策略", "第 4/6 步 · 選擇分流預設與兜底策略", "Шаг 4/6 · Пресет правил и резервная политика"]),
     ("wiz.step4.next", ["» Confirm Routing & Continue →", "» 确认分流配置并下一步 →", "» 確認分流設定並下一步 →", "» Подтвердить правила и далее →"]),
     ("wiz.step5", ["Step 5/6 · Transparent Proxy & System Integration", "第 5/6 步 · 透明代理模式与系统接入", "第 5/6 步 · 透明代理模式與系統接入", "Шаг 5/6 · Прозрачный прокси и интеграция"]),
-    ("wiz.step5.tp_tproxy", ["Linux TProxy (Recommended: kernel transparent proxy for host & containers)", "Linux TProxy 透明代理（默认推荐：内核级转发，接管本机与容器流量）", "Linux TProxy 透明代理（預設推薦：核心級轉發，接管本機與容器流量）", "Linux TProxy (рекомендуется: прозрачный прокси ядра для хоста и контейнеров)"]),
-    ("wiz.step5.tp_tun", ["TUN Virtual Interface (Global virtual network adapter)", "TUN 虚拟网卡透明代理（创建虚拟网络接口接管全局流量）", "TUN 虛擬網卡透明代理（建立虛擬網路介面接管全域流量）", "Виртуальный сетевой интерфейс TUN"]),
+    ("wiz.step5.tp_tproxy", ["Linux TProxy (Recommended: kernel TCP/UDP transparent proxy; ICMP ping is not proxied)", "Linux TProxy 透明代理（默认推荐：内核级接管 TCP/UDP 流量；ICMP ping 不走代理）", "Linux TProxy 透明代理（預設推薦：核心級接管 TCP/UDP 流量；ICMP ping 不走代理）", "Linux TProxy (рекомендуется: прозрачный прокси TCP/UDP; без ICMP ping)"]),
+    ("wiz.step5.tp_tun", ["TUN Virtual Interface (L3 virtual adapter, handles TCP/UDP & ICMP ping)", "TUN 虚拟网卡透明代理（三层虚拟网卡，同时接管 TCP/UDP 与 ICMP ping）", "TUN 虛擬網卡透明代理（三層虛擬網卡，同時接管 TCP/UDP 與 ICMP ping）", "Виртуальный сетевой интерфейс TUN (TCP/UDP и ICMP ping)"]),
     ("wiz.step5.tp_off", ["Off (Listen on local port only; pair with Shell / Docker environment)", "关闭透明代理（仅监听本地端口，配合终端或 Docker 环境变量使用）", "關閉透明代理（僅監聽本地連接埠，配合終端或 Docker 環境變數使用）", "Выкл (только локальный порт и переменные среды)"]),
     ("wiz.step5.shell", ["Inject shell proxy helpers (`proxy_on`/`proxy_off`, active only while core runs)", "向终端写入代理辅助脚本（提供 proxy_on/off，仅在内核运行时自动生效）", "向終端寫入代理輔助腳本（提供 proxy_on/off，僅在核心執行時自動生效）", "Добавить функции прокси в shell (proxy_on/off, активны при работающем ядре)"]),
     ("wiz.step5.docker", ["Configure Docker daemon proxy (`docker pull` via local proxy)", "配置 Docker 守护进程代理（为 docker pull 自动设置本地代理）", "設定 Docker 守護行程代理（為 docker pull 自動設定本地代理）", "Настроить прокси для демона Docker"]),

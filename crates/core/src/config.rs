@@ -411,7 +411,7 @@ pub fn build_config(input: &BuildInput) -> BuiltConfig {
         json!({ "level": s.log_level, "timestamp": true }),
     );
     config.insert("dns".into(), dns);
-    let mut inbounds = build_inbounds(s);
+    let mut inbounds = build_inbounds(s, v);
     if probe {
         let users: Vec<Value> = (0..PROBE_SLOTS)
             .map(|slot| json!({ "username": probe_user(slot), "password": PROBE_PASS }))
@@ -475,7 +475,7 @@ fn all_known_tags(outbounds: &[Value], endpoints: &[Value]) -> HashSet<String> {
         .collect()
 }
 
-fn build_inbounds(s: &Settings) -> Vec<Value> {
+fn build_inbounds(s: &Settings, v: CoreVersion) -> Vec<Value> {
     let mut inbounds = vec![json!({
         "type": "mixed",
         "tag": "mixed-in",
@@ -494,8 +494,12 @@ fn build_inbounds(s: &Settings) -> Vec<Value> {
             "mtu": s.tun_mtu,
             "auto_route": true,
             "strict_route": s.tun_strict_route,
-            "stack": s.tun_stack.as_str(),
         });
+        // Official sing-box 1.15+ builds omit `with_gvisor` by default; only set `stack`
+        // on < 1.15 or when `system` is explicitly chosen.
+        if !v.at_least(1, 15) || s.tun_stack == crate::model::TunStack::System {
+            tun["stack"] = json!(s.tun_stack.as_str());
+        }
         // Apple systems only take `utunN` names; sing-box picks a free one there.
         if !cfg!(any(target_os = "macos", target_os = "ios")) {
             tun["interface_name"] = json!("BoxPilot");
@@ -642,7 +646,7 @@ fn build_route(s: &Settings, rs: &mut RuleSets, custom: Vec<Value>) -> Value {
         "find_process": true,
         "default_domain_resolver": { "server": "dns-direct" },
     });
-    if !s.tun_enabled && (s.tproxy_enabled || (cfg!(target_os = "linux") && crate::sys::is_elevated())) {
+    if (s.tproxy_enabled && !s.tun_enabled) || (cfg!(target_os = "linux") && crate::sys::is_elevated()) {
         route["default_mark"] = json!(TPROXY_BYPASS_MARK);
     }
     route
